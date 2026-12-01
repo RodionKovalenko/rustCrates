@@ -193,6 +193,12 @@ Validierungsloss (Cross-Entropy pro Token, GPT-NeoX-Tokenizer), Tesla T4, f16:
                                                                                 Schritt 8252 (3,1468)
   real                     3,73   3,38   3,18   3,05   2,96   2,92    14.850
 
+Runde 3 (jeweils auf herm-wo-all-wav-hybrid, Trainingszeit auf 2,05 h begrenzt):
+  Architektur      Schritt 1500   3000   4500   6000   7500   9000   Tokens/s
+  …-qknorm, LR 6e-4        3,80   3,41   3,19   3,02   2,92   2,87    11.150
+  …-vphase                 4,01   3,57   3,33   3,17   3,08  (3,05)    9.250   Zeitlimit: Schluss bei
+                                                                                Schritt 8297 (3,0492)
+
 Erkenntnisse:
   - Volles Fenster + richtiges RoPE: −0,08.
   - Komplexes V allein: kein Gewinn.
@@ -216,6 +222,14 @@ Erkenntnisse:
   - Mischer zusätzlich in jeder Schicht (parallel): bei gleicher Schrittzahl 0,01 schlechter als hybrid,
     trotz +5,7 M Parametern, und 28 % langsamer. Attention und Mischer abwechselnd ist die bessere Aufteilung.
   - Abstand zum reellen Modell noch 0,11 (herm-wo-all-wav-hybrid 3,025 gegenüber real 2,920).
+
+Runde 3 (01.12.2026):
+  - QK-Norm (komplexe Skala c_h pro Head) zusammen mit doppelter Lernrate 6e-4: 2,870, −0,155 gegenüber
+    herm-wo-all-wav-hybrid und erstmals BESSER als das reelle Modell (2,920). Gradientennorm am Ende 0,64.
+    Achtung: QK-Norm und Lernrate sind hier gemeinsam geändert; welcher Anteil von der Lernrate kommt, zeigt
+    erst ein Kontrolllauf (herm-wo-all-wav-hybrid mit 6e-4, und das reelle Modell mit 6e-4).
+  - Wertphase e^{−i(t−s)f}: bei gleicher Schrittzahl 0,007 schlechter (8000: 3,056 gegenüber 3,049) und
+    10 % langsamer. Kein Gewinn; die relative Position steckt schon über RoPE in den Scores.
 
 Fazit (28.11.2026):
   Bestes komplexes Modell: herm-wo-all-wav-hybrid = hermitesche Scores, komplexes V, Wo, normale Residuals,
