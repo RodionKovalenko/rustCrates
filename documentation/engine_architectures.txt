@@ -198,6 +198,8 @@ Runde 3 (jeweils auf herm-wo-all-wav-hybrid, Trainingszeit auf 2,05 h begrenzt):
   …-qknorm, LR 6e-4        3,80   3,41   3,19   3,02   2,92   2,87    11.150
   …-vphase                 4,01   3,57   3,33   3,17   3,08  (3,05)    9.250   Zeitlimit: Schluss bei
                                                                                 Schritt 8297 (3,0492)
+  …-selective              3,99   3,56   3,30   3,15   3,04   3,00    10.450
+  herm-wo-all-wav-hybrid2  4,02   3,57   3,31   3,15   3,06   3,02    11.050
 
 Erkenntnisse:
   - Volles Fenster + richtiges RoPE: −0,08.
@@ -230,6 +232,11 @@ Runde 3 (01.12.2026):
     erst ein Kontrolllauf (herm-wo-all-wav-hybrid mit 6e-4, und das reelle Modell mit 6e-4).
   - Wertphase e^{−i(t−s)f}: bei gleicher Schrittzahl 0,007 schlechter (8000: 3,056 gegenüber 3,049) und
     10 % langsamer. Kein Gewinn; die relative Position steckt schon über RoPE in den Scores.
+  - Selektiver Mischer (Skalen-Gates pro Token): 3,001, −0,025, gleiche Geschwindigkeit, +0,1 M Parameter.
+  - Mischer : Attention = 2 : 1 (hybrid2): 3,017, −0,008, dazu 7 % schneller (11.050 Tokens/s) und 0,2 M
+    kleiner. Attention in nur 4 von 12 Schichten reicht.
+  - Alle vier GPU-Selbsttests vor dem Training bestanden (Loss identisch, Gradienten bis ~1e-6 gleich).
+  Nächster Schritt: Kontrolllauf mit LR 6e-4 (Basis und real), dann Kombination qknorm + selective + hybrid2.
 
 Fazit (28.11.2026):
   Bestes komplexes Modell: herm-wo-all-wav-hybrid = hermitesche Scores, komplexes V, Wo, normale Residuals,
