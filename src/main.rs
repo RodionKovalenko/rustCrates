@@ -45,6 +45,8 @@ Own GPU engine (hand-written backward pass; on a GPU build with --features gpu-e
                                                        (default: 20000 16 0.0003 new 256 f16); checkpoint
                                                        STORAGE/engine_lm.*, only a better model is saved
   engine-bench [micro_batch] [f16|f32] [steps]       training speed of the default model on random tokens
+  engine-gpu-check [arch]                            loss and gradients of a small model of the architecture
+                                                     (default: ENGINE_ARCH, else new) on the GPU against the CPU
   engine-generate [--tokens N] [--temperature T] [--top-k K] [--penalty P] [--seed S] [--cpu] <text>
                                                      continue a text with the engine model (STORAGE/engine_lm)
   engine-finetune [qa folder] [epochs] [learning_rate] [f16|f32]
@@ -99,6 +101,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("pretrain") => pretrain_command(&args)?,
         Some("engine-pretrain") => engine_pretrain_command(&args)?,
         Some("engine-bench") => engine_bench_command(&args)?,
+        Some("engine-gpu-check") => engine_gpu_check_command(&args)?,
         Some("engine-generate") => engine_generate_command(&args)?,
         Some("engine-finetune") => engine_finetune_command(&args)?,
         Some("engine-qa") => engine_qa_command(&args)?,
@@ -248,7 +251,7 @@ fn engine_pretrain_command(args: &[String]) -> Result<(), Box<dyn std::error::Er
     settings.resume = args.get(6).is_some_and(|m| m == "resume");
     // Architecture of a new model: ENGINE_ARCH = rm | rm-pos | complex-v | new (default: new).
     if let Ok(arch) = std::env::var("ENGINE_ARCH") {
-        settings.config = neural_networks::neural_networks::gpu_engine::model::EngineConfig::preset(&arch).ok_or_else(|| format!("unknown ENGINE_ARCH {arch} (rm, rm-pos, complex-v, new)"))?;
+        settings.config = neural_networks::neural_networks::gpu_engine::model::EngineConfig::preset(&arch).ok_or_else(|| format!("unknown ENGINE_ARCH {arch} (see EngineConfig::preset)"))?;
     }
     if let Some(window) = args.get(7).filter(|w| w.as_str() != "-") {
         settings.config.window = window.parse()?;
@@ -272,6 +275,24 @@ fn engine_pretrain_command(args: &[String]) -> Result<(), Box<dyn std::error::Er
         neural_networks::neural_networks::gpu_engine::train::pretrain(neural_networks::neural_networks::gpu_engine::cpu::CpuBackend, &settings)?;
     }
     Ok(())
+}
+
+/// engine-gpu-check [arch]: a small model of the architecture on the GPU against the CPU (fails on a difference).
+fn engine_gpu_check_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use neural_networks::neural_networks::gpu_engine::model::EngineConfig;
+    let arch = args.get(2).cloned().or_else(|| std::env::var("ENGINE_ARCH").ok()).unwrap_or_else(|| "new".into());
+    let config = EngineConfig::preset(&arch).ok_or_else(|| format!("unknown architecture {arch}"))?;
+    #[cfg(feature = "gpu-engine")]
+    {
+        let report = neural_networks::neural_networks::gpu_engine::check::gpu_check(&config, 1e-4)?;
+        println!("GPU check of {arch}: OK. {report}");
+        Ok(())
+    }
+    #[cfg(not(feature = "gpu-engine"))]
+    {
+        let _ = config;
+        Err("built without the feature gpu-engine: no GPU to check".into())
+    }
 }
 
 /// engine-bench [micro_batch] [f16|f32] [steps]: forward + backward + AdamW of the default model on random tokens.

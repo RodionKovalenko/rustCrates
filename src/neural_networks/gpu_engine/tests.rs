@@ -7,7 +7,7 @@ use super::{
 };
 
 fn tiny() -> EngineConfig {
-    EngineConfig { vocab_size: 40, width: 32, layers: 2, heads: 2, ffn_hidden: 24, window: 3, seq_len: 8, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, real: false, tokenizer: String::new() }
+    EngineConfig { vocab_size: 40, width: 32, layers: 2, heads: 2, ffn_hidden: 24, window: 3, seq_len: 8, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, real: false, tokenizer: String::new() }
 }
 
 fn real_tiny(window: usize) -> EngineConfig {
@@ -251,6 +251,14 @@ fn finetuning_runs_end_to_end_on_a_small_model() {
 fn check_architecture(config: EngineConfig) {
     use super::backend::Backend;
     let mut model = Model::new(CpuBackend, config.clone(), 21);
+    // The selective gates (Wsel = 0) and QK scales (c = 1) start at special values: move them away from those.
+    let mut start = CpuBackend.download(&model.params);
+    for segment in model.layout.segments.iter().filter(|s| s.name.contains("wsel") || s.name.contains("qk_scale")) {
+        for (k, p) in start[segment.offset..segment.offset + segment.len()].iter_mut().enumerate() {
+            *p += ((k * 7 + 3) % 13) as f32 / 13.0 - 0.5;
+        }
+    }
+    model = Model::from_parameters(CpuBackend, config.clone(), &start);
     let window = windows(&config, 2, 17);
     let t = config.seq_len;
     let loss = model.forward_backward(&window, false, 1.0);
@@ -322,6 +330,14 @@ fn every_architecture_variant_has_exact_gradients() {
     }
     // The hybrid mixer together with RMS norm, scaled initialization and the tied head (herm-wo-all-wav-hybrid).
     check_architecture(EngineConfig { wavelet_mixer: super::model::WaveletMixer::Hybrid, rms_norm: true, scaled_init: true, tied_head: true, ..herm_wo.clone() });
+    // Round 3: QK norm, value phase, selective mixer, two mixers per attention (3 layers: 2 mixers, 1 attention),
+    // each and all together on herm-wo-all.
+    let all = EngineConfig { rms_norm: true, scaled_init: true, tied_head: true, ..herm_wo.clone() };
+    check_architecture(EngineConfig { qk_norm: true, ..herm_wo.clone() });
+    check_architecture(EngineConfig { value_phase: true, ..herm_wo.clone() });
+    check_architecture(EngineConfig { wavelet_mixer: super::model::WaveletMixer::Hybrid, selective_mixer: true, ..all.clone() });
+    check_architecture(EngineConfig { wavelet_mixer: super::model::WaveletMixer::Hybrid2, layers: 3, ..all.clone() });
+    check_architecture(EngineConfig { wavelet_mixer: super::model::WaveletMixer::Hybrid2, layers: 3, qk_norm: true, value_phase: true, selective_mixer: true, ..all.clone() });
     // The real control model (window 3 and full).
     for window in [3, 8] {
         check_architecture(real_tiny(window));
@@ -337,7 +353,7 @@ fn old_checkpoint_configs_load_as_the_rm_architecture() {
     let german = EngineConfig { tokenizer: "src/neural_networks/tokenizers/german_bpe_32k.json".into(), vocab_size: 32000, ..EngineConfig::default() };
     assert_eq!(serde_json::from_str::<EngineConfig>(&serde_json::to_string(&german).unwrap()).unwrap(), german);
     assert!(Layout::new(&config).final_norm.is_none());
-    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "real"] {
+    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "real"] {
         assert_eq!(EngineConfig::preset(name).unwrap().seq_len, 512);
     }
     // The real control model has about the parameters of the complex one.
@@ -504,7 +520,7 @@ fn wavelet_conv_is_causal_and_matches_a_direct_sum() {
     let mut v = vec![0.0f32; rows * 2];
     v[p * 2] = 1.0;
     let mut z = vec![0.0f32; rows * 2];
-    CpuBackend.wavelet_conv(&v, 2, 0, 1, rows, seq_len, 1, &params, 0, scales * taps, scales, taps, &mut z);
+    CpuBackend.wavelet_conv(&v, 2, 0, 1, rows, seq_len, 1, &params, 0, scales * taps, scales, taps, None, &mut z);
     for r in 0..rows {
         let mut expected = (0.0f32, 0.0f32);
         for s in 0..scales {
@@ -516,6 +532,125 @@ fn wavelet_conv_is_causal_and_matches_a_direct_sum() {
             }
         }
         assert_eq!((z[r * 2], z[r * 2 + 1]), expected, "row {r}");
+    }
+    // Selective: scale s weighted by 2 sigmoid(a[r, s]) of its output row.
+    let a: Vec<f32> = (0..rows * scales).map(|i| ((i * 7) % 11) as f32 / 5.0 - 1.0).collect();
+    CpuBackend.wavelet_conv(&v, 2, 0, 1, rows, seq_len, 1, &params, 0, scales * taps, scales, taps, Some((&a, scales)), &mut z);
+    for r in 0..rows {
+        let mut expected = (0.0f32, 0.0f32);
+        for s in 0..scales {
+            let g = 2.0 / (1.0 + (-a[r * scales + s]).exp());
+            for k in 0..taps {
+                if r / seq_len == p / seq_len && r >= p && r - p == k << s {
+                    expected.0 += g * params[s * taps + k];
+                    expected.1 += g * params[scales * taps + s * taps + k];
+                }
+            }
+        }
+        assert!((z[r * 2] - expected.0).abs() < 1e-5 && (z[r * 2 + 1] - expected.1).abs() < 1e-5, "selective row {r}: {:?} vs {expected:?}", (z[r * 2], z[r * 2 + 1]));
+    }
+}
+
+/// Finite differences (step h; the variants checked here are smooth) for the given entries (segment name, index in
+/// the segment) of a model with parameters perturbed like in `check_architecture`.
+fn check_entries(config: &EngineConfig, entries: &[(String, usize)], h: f32) -> usize {
+    use super::backend::Backend;
+    let model = Model::new(CpuBackend, config.clone(), 5);
+    let mut params = CpuBackend.download(&model.params);
+    for segment in model.layout.segments.iter().filter(|s| s.name.contains("wsel") || s.name.contains("qk_scale")) {
+        for (k, p) in params[segment.offset..segment.offset + segment.len()].iter_mut().enumerate() {
+            *p += ((k * 7 + 3) % 13) as f32 / 13.0 - 0.5;
+        }
+    }
+    let window = windows(config, 2, 11);
+    let mut model = Model::from_parameters(CpuBackend, config.clone(), &params);
+    model.zero_grads();
+    model.forward_backward(&window, true, 1.0);
+    let grads = CpuBackend.download(&model.grads);
+    let mut checked = 0;
+    for (name, k) in entries {
+        let segment = model.layout.segment(name).unwrap_or_else(|| panic!("no segment {name}"));
+        let i = segment.offset + k;
+        let loss = |d: f32| {
+            let mut p = params.clone();
+            p[i] += d;
+            Model::from_parameters(CpuBackend, config.clone(), &p).forward_backward(&window, false, 1.0)
+        };
+        let numeric = (loss(h) - loss(-h)) / (2.0 * h as f64);
+        let analytic = grads[i] as f64;
+        let scale = numeric.abs().max(analytic.abs());
+        if scale > 3e-4 {
+            checked += 1;
+            assert!((numeric - analytic).abs() <= 0.05 * scale + 3e-5, "{name} [{k}]: numeric {numeric} vs analytic {analytic}");
+        }
+    }
+    checked
+}
+
+#[test]
+fn round3_parameters_have_exact_gradients() {
+    use super::model::{WaveletMixer, WAVELET_SCALES};
+    let base = EngineConfig { vocab_size: 40, width: 16, layers: 2, heads: 2, ffn_hidden: 12, window: 16, seq_len: 16, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: true, attention_output: true, rms_norm: true, scaled_init: true, tied_head: true, ..tiny() };
+    let w = base.width;
+    // Value phase: V columns (2w .. 3w) of Wqkv, real and imaginary weights, several rows and channels of both heads.
+    let config = EngineConfig { value_phase: true, ..base.clone() };
+    let entries: Vec<(String, usize)> = ["re", "im"].iter().flat_map(|part| [(0, 0), (3, 5), (9, 8), (15, 15)].map(|(row, j)| (format!("layer0.attention.wqkv.{part}"), row * 3 * w + 2 * w + j))).collect();
+    assert!(check_entries(&config, &entries, 1e-2) >= 6);
+    // QK norm: every complex scale of both heads, and Q / K columns of Wqkv.
+    let config = EngineConfig { qk_norm: true, ..base.clone() };
+    let mut entries: Vec<(String, usize)> = (0..4).map(|k| ("layer0.attention.qk_scale".to_string(), k)).collect();
+    entries.extend([(1, 2), (7, 9), (12, w + 3), (4, w + 14)].map(|(row, col)| ("layer0.attention.wqkv.re".to_string(), row * 3 * w + col)));
+    assert!(check_entries(&config, &entries, 1e-2) >= 6);
+    // Selective mixer (layer 1 of hybrid): Wsel of every scale, and taps.
+    let config = EngineConfig { wavelet_mixer: WaveletMixer::Hybrid, selective_mixer: true, ..base.clone() };
+    let mut entries: Vec<(String, usize)> = (0..WAVELET_SCALES).flat_map(|s| [("layer1.mixer.wsel.re".to_string(), 3 * WAVELET_SCALES + s), ("layer1.mixer.wsel.im".to_string(), 10 * WAVELET_SCALES + s)]).collect();
+    entries.extend([0, 37, 70].map(|k| ("layer1.mixer.taps.re".to_string(), k)));
+    assert!(check_entries(&config, &entries, 1e-2) >= 10);
+}
+
+#[test]
+fn value_phase_round_trips_and_head_norm_normalizes() {
+    use super::backend::Backend;
+    // phase_rotate(+1) then (-1) is the identity and keeps every |v|.
+    let (rows, seq_len, heads, hd) = (12, 6, 2, 4);
+    let ld = 3 * heads * hd;
+    let x: Vec<f32> = (0..rows * ld).map(|i| ((i * 13) % 17) as f32 / 8.0 - 1.0).collect();
+    let mut y = x.clone();
+    CpuBackend.phase_rotate(&mut y, ld, 1, 1 + heads * hd, rows, seq_len, heads, hd, 10000.0, 1.0);
+    for r in 0..rows {
+        for c in 0..heads * hd {
+            let (a, b) = (r * ld + 1 + c, r * ld + 1 + heads * hd + c);
+            assert!(((x[a].powi(2) + x[b].powi(2)) - (y[a].powi(2) + y[b].powi(2))).abs() < 1e-5);
+        }
+    }
+    assert_eq!(y[0], x[0], "column outside the values changed");
+    CpuBackend.phase_rotate(&mut y, ld, 1, 1 + heads * hd, rows, seq_len, heads, hd, 10000.0, -1.0);
+    assert!(x.iter().zip(&y).all(|(a, b)| (a - b).abs() < 1e-5));
+    // Relative phase: the product v_s conj(v_t) of rotated values depends only on t - s (here s = 1, t = 4 and 2, 5).
+    let one = vec![1.0f32, 0.0];
+    let rotated = |p: usize| {
+        let mut b = vec![0.0f32; seq_len * 2];
+        for r in 0..seq_len {
+            b[r * 2..r * 2 + 2].copy_from_slice(&one);
+        }
+        CpuBackend.phase_rotate(&mut b, 2, 0, 1, seq_len, seq_len, 1, 1, 10000.0, 1.0);
+        (b[p * 2], b[p * 2 + 1])
+    };
+    let prod = |s: usize, t: usize| {
+        let (a, b) = (rotated(s), rotated(t));
+        (a.0 * b.0 + a.1 * b.1, a.1 * b.0 - a.0 * b.1)
+    };
+    let (p1, p2) = (prod(1, 4), prod(2, 5));
+    assert!((p1.0 - p2.0).abs() < 1e-5 && (p1.1 - p2.1).abs() < 1e-5);
+    // Head norm: every head of the output has mean |y|^2 = |c_h|^2.
+    let xh: Vec<f32> = (0..rows * heads * 2 * hd).map(|i| ((i * 5) % 9) as f32 - 4.0).collect();
+    let params = vec![0.5f32, 2.0, 1.0, -1.0]; // c_0 = 0.5 + i, c_1 = 2 - i
+    let (mut yh, mut stats) = (vec![0.0f32; xh.len()], vec![0.0f32; rows * heads]);
+    CpuBackend.head_norm(&xh, rows, heads, hd, 1e-8, &params, Some(0), &mut yh, &mut stats);
+    for b in 0..rows * heads {
+        let ms: f32 = yh[b * 2 * hd..(b + 1) * 2 * hd].iter().map(|v| v * v).sum::<f32>() / hd as f32;
+        let c2 = if b % heads == 0 { 0.25 + 1.0 } else { 4.0 + 1.0 };
+        assert!((ms - c2).abs() < 1e-3 * c2, "head {b}: {ms} vs {c2}");
     }
 }
 
@@ -723,14 +858,18 @@ mod cuda_backend {
     /// Loss and every gradient of the CUDA backend against the CPU backend (same parameters, same batch).
     /// `grad_scale` is the loss scale of the GPU pass (as in training with f16 GEMMs); its gradients are divided by it.
     fn compare(precision: Precision, tolerance: f64, grad_scale: f32) {
-        let rm = EngineConfig { vocab_size: 300, width: 64, layers: 2, heads: 4, ffn_hidden: 96, window: 5, seq_len: 32, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, real: false, tokenizer: String::new() };
+        let rm = EngineConfig { vocab_size: 300, width: 64, layers: 2, heads: 4, ffn_hidden: 96, window: 5, seq_len: 32, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, real: false, tokenizer: String::new() };
         let new = EngineConfig { window: 32, complex_values: true, standard_residual: true, standard_rope: true, ..rm.clone() };
         let real = EngineConfig { width: 48, heads: 4, ffn_hidden: 80, real: true, ..new.clone() };
         let herm_wo = EngineConfig { hermitian_scores: true, attention_output: true, ..new.clone() };
         let all = EngineConfig { rms_norm: true, scaled_init: true, tied_head: true, ..herm_wo.clone() };
         let hybrid = EngineConfig { wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::Hybrid, ..herm_wo.clone() };
         let parallel = EngineConfig { wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::Parallel, ..herm_wo.clone() };
-        for config in [rm, new, herm_wo, all, hybrid, parallel, real] {
+        let qknorm = EngineConfig { qk_norm: true, ..all.clone() };
+        let vphase = EngineConfig { value_phase: true, ..all.clone() };
+        let selective = EngineConfig { wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::Hybrid, selective_mixer: true, ..all.clone() };
+        let hybrid2 = EngineConfig { wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::Hybrid2, layers: 3, qk_norm: true, value_phase: true, selective_mixer: true, ..all.clone() };
+        for config in [rm, new, herm_wo, all, hybrid, parallel, qknorm, vphase, selective, hybrid2, real] {
             compare_config(precision, tolerance, grad_scale, config);
         }
     }
@@ -738,36 +877,10 @@ mod cuda_backend {
     fn compare_config(precision: Precision, tolerance: f64, grad_scale: f32, config: EngineConfig) {
         let Some(backend) = gpu(precision) else { return };
         println!("GPU: {}, {config:?}", backend.device_name());
-        let mut cpu = Model::new(CpuBackend, config.clone(), 3);
-        let params = cpu.params.clone();
-        let mut cuda = Model::from_parameters(backend, config.clone(), &params);
-        let ids = windows(&config, 3, 9);
-        cpu.zero_grads();
-        cuda.zero_grads();
-        let (l_cpu, l_gpu) = (cpu.forward_backward(&ids, true, 1.0), cuda.forward_backward(&ids, true, grad_scale));
-        println!("{precision:?}: loss cpu {l_cpu:.6}, gpu {l_gpu:.6}");
-        assert!((l_cpu - l_gpu).abs() < tolerance * l_cpu.abs(), "loss cpu {l_cpu} gpu {l_gpu}");
-        use super::super::backend::Backend;
-        let g_gpu: Vec<f32> = cuda.backend.download(&cuda.grads).iter().map(|g| g / grad_scale).collect();
-        let mut relative: Vec<f64> = Vec::new();
-        let mut worst = (0.0f64, String::new());
-        for seg in &cpu.layout.segments {
-            let (a, b) = (&cpu.grads[seg.offset..seg.offset + seg.len()], &g_gpu[seg.offset..seg.offset + seg.len()]);
-            let norm = a.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6) as f64;
-            let diff = a.iter().zip(b).map(|(x, y)| (x - y).abs() as f64).fold(0.0, f64::max) / norm;
-            relative.extend(a.iter().zip(b).map(|(x, y)| (x - y).abs() as f64 / norm));
-            if diff > worst.0 {
-                worst = (diff, seg.name.clone());
-            }
-            assert!(diff < tolerance, "{precision:?} {}: GPU gradient differs by {diff:.2e}", seg.name);
-        }
-        relative.sort_by(|a, b| a.partial_cmp(b).unwrap());
-        println!(
-            "{precision:?}: largest relative gradient difference {:.2e} ({}), median {:.2e}",
-            worst.0,
-            worst.1,
-            relative[relative.len() / 2]
-        );
+        let c = crate::neural_networks::gpu_engine::check::compare_backends(backend, &config, grad_scale);
+        println!("{precision:?}: loss cpu {:.6}, gpu {:.6}; largest relative gradient difference {:.2e} ({}), median {:.2e}", c.loss_cpu, c.loss_gpu, c.worst, c.worst_segment, c.median);
+        assert!((c.loss_cpu - c.loss_gpu).abs() < tolerance * c.loss_cpu.abs(), "loss cpu {} gpu {}", c.loss_cpu, c.loss_gpu);
+        assert!(c.worst < tolerance, "{precision:?} {}: GPU gradient differs by {:.2e}", c.worst_segment, c.worst);
     }
 
     #[test]
@@ -843,7 +956,7 @@ fn german_tokenizer_loads_in_rust_and_round_trips() {
 #[test]
 #[ignore]
 fn print_preset_parameter_counts() {
-    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "real"] {
+    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "real"] {
         let (total, layers) = Layout::new(&EngineConfig::preset(name).unwrap()).parameter_counts();
         println!("PRESET {name}: {:.1} M total, {:.1} M in the layers", total as f64 / 1e6, layers as f64 / 1e6);
     }

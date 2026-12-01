@@ -1,0 +1,76 @@
+//! Whole-model check of the CUDA backend against the CPU reference: same parameters and batch, then the loss and the
+//! gradient of every parameter segment are compared. Run on the training GPU before a long job
+//! (`engine-gpu-check <arch>`), so that a wrong kernel shows up in seconds instead of as a bad training run.
+
+use super::backend::Backend;
+use super::cpu::CpuBackend;
+use super::cuda::{CudaBackend, Precision};
+use super::model::{EngineConfig, Model, WaveletMixer};
+
+/// A small model of the same architecture as `c` (all flags kept; enough layers for every layer kind).
+pub fn small_config(c: &EngineConfig) -> EngineConfig {
+    let layers = if c.wavelet_mixer == WaveletMixer::Hybrid2 { 3 } else { 2 };
+    let (width, ffn_hidden) = if c.real { (48, 80) } else { (64, 96) };
+    EngineConfig { vocab_size: 300, width, heads: 4, ffn_hidden, seq_len: 32, window: c.window.min(32), layers, ..c.clone() }
+}
+
+/// Result of a comparison: relative loss difference and the largest relative gradient difference (with its segment).
+pub struct Comparison {
+    pub loss_cpu: f64,
+    pub loss_gpu: f64,
+    pub worst: f64,
+    pub worst_segment: String,
+    pub median: f64,
+}
+
+/// Loss and gradients of `config` on the GPU (`grad_scale`: loss scale of the GPU pass, divided out) against the CPU.
+pub fn compare_backends(backend: CudaBackend, config: &EngineConfig, grad_scale: f32) -> Comparison {
+    let mut cpu = Model::new(CpuBackend, config.clone(), 3);
+    let params = cpu.params.clone();
+    let mut gpu = Model::from_parameters(backend, config.clone(), &params);
+    let t = config.seq_len;
+    let mut seed = 9u64;
+    let ids: Vec<u32> = (0..3 * (t + 1))
+        .map(|_| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((seed >> 33) % config.vocab_size as u64) as u32
+        })
+        .collect();
+    cpu.zero_grads();
+    gpu.zero_grads();
+    let (loss_cpu, loss_gpu) = (cpu.forward_backward(&ids, true, 1.0), gpu.forward_backward(&ids, true, grad_scale));
+    let g_gpu: Vec<f32> = gpu.backend.download(&gpu.grads).iter().map(|g| g / grad_scale).collect();
+    let mut relative = Vec::new();
+    let (mut worst, mut worst_segment) = (0.0f64, String::new());
+    for seg in &cpu.layout.segments {
+        let (a, b) = (&cpu.grads[seg.offset..seg.offset + seg.len()], &g_gpu[seg.offset..seg.offset + seg.len()]);
+        let norm = a.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6) as f64;
+        let diff = a.iter().zip(b).map(|(x, y)| (x - y).abs() as f64).fold(0.0, f64::max) / norm;
+        relative.extend(a.iter().zip(b).map(|(x, y)| (x - y).abs() as f64 / norm));
+        if diff > worst || diff.is_nan() {
+            (worst, worst_segment) = (if diff.is_nan() { f64::INFINITY } else { diff }, seg.name.clone());
+        }
+    }
+    relative.sort_by(|a, b| a.total_cmp(b));
+    let median = relative.get(relative.len() / 2).copied().unwrap_or(0.0);
+    Comparison { loss_cpu, loss_gpu, worst, worst_segment, median }
+}
+
+/// `engine-gpu-check`: compares a small model of the architecture `config` on the GPU (f32 GEMMs) with the CPU;
+/// an error if the loss or a gradient differs by more than `tolerance` (relative).
+pub fn gpu_check(config: &EngineConfig, tolerance: f64) -> Result<String, String> {
+    let small = small_config(config);
+    let backend = CudaBackend::new(0, Precision::F32)?;
+    let device = backend.device_name();
+    let c = compare_backends(backend, &small, 1.0);
+    let report = format!(
+        "{device}: loss cpu {:.6} gpu {:.6}; largest relative gradient difference {:.2e} ({}), median {:.2e}",
+        c.loss_cpu, c.loss_gpu, c.worst, c.worst_segment, c.median
+    );
+    let loss_ok = (c.loss_cpu - c.loss_gpu).abs() <= tolerance * c.loss_cpu.abs();
+    if loss_ok && c.worst <= tolerance {
+        Ok(report)
+    } else {
+        Err(format!("GPU and CPU differ: {report}"))
+    }
+}

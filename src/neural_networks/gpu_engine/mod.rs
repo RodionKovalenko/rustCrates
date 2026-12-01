@@ -9,6 +9,8 @@
 //!     -> ComplexToLinear -> linear head -> softmax cross-entropy
 
 pub mod backend;
+#[cfg(feature = "gpu-engine")]
+pub mod check;
 pub mod cpu;
 #[cfg(feature = "gpu-engine")]
 pub mod cuda;

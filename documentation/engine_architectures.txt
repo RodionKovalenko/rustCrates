@@ -68,19 +68,31 @@ Komplexe Norm (pro Token, über die w Kanäle; γ, β komplex pro Kanal):
     Scores pro Head (s <= t, kausal, innerhalb des Fensters):
         ComplexToLinear:   q̃ = [Qr|Qi]·Cq, k̃ = [Kr|Ki]·Ck  (2d -> d reell), score = q̃·k̃ / sqrt(d)
         hermitesch:        score = Re( Σ q · conj(k) ) / sqrt(2d)      (hermitian_scores)
+    QK-Norm (qk_norm, nach RoPE; Drehungen ändern den Betrag nicht):
+        q ← c_h · q / rms(q),  k ← k / rms(k)       rms(x) = sqrt(mean_j |x_j|² + ε) über die d Werte des Heads;
+                                                     c_h komplex pro Head (Startwert 1): |c_h| = Temperatur,
+                                                     arg(c_h) mischt Re und Im von Σ q·conj(k) in den Score
     P = softmax(score) über die sichtbaren Positionen
+    Wertphase (value_phase):  V_s ← V_s · e^{i·s·f_j}   vor der Gewichtung, f_j = 10000^(−j/d), j = Kanal im Head
     att = P · Re(V)                     (nur Realteil)          oder
     att = P · V                         (komplex, complex_values)
+    Wertphase:                att_t ← att_t · e^{−i·t·f_j}   => att_t = Σ_s P_ts · V_s · e^{−i·(t−s)·f_j}:
+                                                     jeder Wert trägt seinen Abstand t − s als Phase
     a_out = att · Wo                    (attention_output; sonst a_out = att)
 
 3b. Wavelet-Mischer (wavelet_mixer; nutzt dasselbe h)
 
     [v | g] = h · Wvg                                (w -> 2w, komplex)
-    z_t = Σ_{s=0..6} Σ_{k=0..7} c[s,k] ⊙ v_{t − k·2^s}   kausal, nur innerhalb der Sequenz; c komplex pro
-                                                         Kanal, Startwert Morlet-Wavelet; Reichweite 449 Tokens
+    z_t = Σ_{s=0..6} g_{t,s} Σ_{k=0..7} c[s,k] ⊙ v_{t − k·2^s}
+                                                     kausal, nur innerhalb der Sequenz; c komplex pro Kanal,
+                                                     Startwert Morlet-Wavelet; Reichweite 449 Tokens
+         g_{t,s} = 1                                 (ohne selective_mixer)
+         g_{t,s} = 2·σ( Re(h_t · Wsel)_s )           (selective_mixer: Wsel komplex w x 7, Startwert 0 => g = 1;
+                                                     jedes Token wählt, wie stark es nahe / ferne Skalen nutzt)
     u = z ⊙ splitSiLU(g)
     m_out = u · Wo_mix                               (w -> w, komplex)
     hybrid:   Schichten 1, 3, 5, ... (gezählt ab 0) haben NUR den Mischer, keine Attention
+    hybrid2:  nur die Schichten 2, 5, 8, 11 haben Attention, alle anderen NUR den Mischer (2 : 1)
     parallel: jede Schicht hat Attention UND Mischer
 
 3c. Residual nach Attention / Mischer
@@ -127,12 +139,20 @@ Spalten: Fenster | RoPE | Scores | V | Wo | Residual | Norm | Ausgabe | Mischer 
   herm-wo-wav-hybrid herm-wo, jede zweite Attention durch den Wavelet-Mischer ersetzt            | 63,4 / 24,6 M
   herm-wo-wav-parallel herm-wo + Wavelet-Mischer in jeder Schicht                                | 69,1 / 30,3 M
   herm-wo-all-wav-hybrid herm-wo-all + jede zweite Attention durch den Wavelet-Mischer ersetzt    | 50,4 / 24,6 M
+  Runde 3, jeweils auf herm-wo-all-wav-hybrid:
+  herm-wo-all-wav-hybrid-qknorm    + QK-Norm mit komplexer Skala pro Head                        | 50,4 / 24,6 M
+  herm-wo-all-wav-hybrid-vphase    + Wertphase e^{−i(t−s)f} (keine zusätzlichen Parameter)       | 50,4 / 24,6 M
+  herm-wo-all-wav-hybrid-selective + selektiver Mischer (Skalen-Gates pro Token)                  | 50,4 / 24,7 M
+  herm-wo-all-wav-hybrid2          Mischer : Attention = 2 : 1 (Attention in 4 von 12 Schichten)  | 50,2 / 24,4 M
   real               reelles Kontrollmodell (Abschnitt 6)                                         | 59,9 / 21,2 M
 
   CTL = ComplexToLinear, herm. = hermitesch Re(q·conj k), RM = β-skaliert mit Leaky-ReLU.
 
 EngineConfig-Felder: window, standard_rope, hermitian_scores, complex_values, attention_output,
-standard_residual, rms_norm, scaled_init, tied_head, wavelet_mixer (none | hybrid | parallel), real, tokenizer.
+standard_residual, rms_norm, scaled_init, tied_head, wavelet_mixer (none | hybrid | hybrid2 | parallel), qk_norm,
+value_phase, selective_mixer, real, tokenizer. Alle Gewichte der komplexen Modelle sind komplex (Wqkv, Wo, Wvg,
+Wo_mix, Wsel, W1, W2, Normen, c_h, Taps, Embedding); reell sind nur der Ausgabe-Bias und, ohne tied_head,
+ComplexToLinear und Head.
 
 
 6. REELLES KONTROLLMODELL (real)

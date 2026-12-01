@@ -22,6 +22,7 @@ const KERNEL_NAMES: &[&str] = &[
     "layer_norm_backward", "rope_to_heads", "rope_from_heads", "softmax_window", "softmax_window_backward", "attention_residual", "real_part_scaled",
     "gated", "gated_backward", "leaky_residual", "leaky_residual_backward", "cross_entropy", "embed", "embed_backward", "adamw",
     "rms_norm", "rms_norm_backward", "swiglu", "swiglu_backward", "rope_rows", "wavelet_conv", "wavelet_conv_backward_input", "wavelet_conv_backward_taps",
+    "wavelet_conv_backward_gates", "head_norm", "head_norm_backward", "phase_rotate",
 ];
 
 const THREADS: u32 = 256;
@@ -328,26 +329,55 @@ impl Backend for CudaBackend {
         unsafe { self.stream.launch_builder(self.f("real_part_scaled")).arg(dy).arg(&r).arg(&ww).arg(&beta).arg(out).launch(grid(rows * w)) }.expect("real_part_scaled");
     }
 
-    fn wavelet_conv(&self, v: &CudaSlice<f32>, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, w: usize, params: &CudaSlice<f32>, taps_re: usize, taps_im: usize, scales: usize, taps: usize, z: &mut CudaSlice<f32>) {
+    fn wavelet_conv(&self, v: &CudaSlice<f32>, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, w: usize, params: &CudaSlice<f32>, taps_re: usize, taps_im: usize, scales: usize, taps: usize, gates: Option<(&CudaSlice<f32>, usize)>, z: &mut CudaSlice<f32>) {
         let a = [ld, re_off, im_off, rows, seq_len, w].map(|x| x as i64);
         let (tr, ti, sc, tp) = (taps_re as i64, taps_im as i64, scales as i64, taps as i64);
-        unsafe { self.stream.launch_builder(self.f("wavelet_conv")).arg(v).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(&a[5]).arg(params).arg(&tr).arg(&ti).arg(&sc).arg(&tp).arg(z).launch(grid(rows * w)) }.expect("wavelet_conv");
+        let (gbuf, gld, has) = (gates.map_or(params, |g| g.0), gates.map_or(0, |g| g.1) as i64, gates.is_some() as i32);
+        unsafe { self.stream.launch_builder(self.f("wavelet_conv")).arg(v).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(&a[5]).arg(params).arg(&tr).arg(&ti).arg(&sc).arg(&tp).arg(gbuf).arg(&gld).arg(&has).arg(z).launch(grid(rows * w)) }.expect("wavelet_conv");
     }
 
-    fn wavelet_conv_backward_input(&self, dz: &CudaSlice<f32>, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, w: usize, params: &CudaSlice<f32>, taps_re: usize, taps_im: usize, scales: usize, taps: usize, dv: &mut CudaSlice<f32>) {
+    fn wavelet_conv_backward_input(&self, dz: &CudaSlice<f32>, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, w: usize, params: &CudaSlice<f32>, taps_re: usize, taps_im: usize, scales: usize, taps: usize, gates: Option<(&CudaSlice<f32>, usize)>, dv: &mut CudaSlice<f32>) {
         let a = [ld, re_off, im_off, rows, seq_len, w].map(|x| x as i64);
         let (tr, ti, sc, tp) = (taps_re as i64, taps_im as i64, scales as i64, taps as i64);
-        unsafe { self.stream.launch_builder(self.f("wavelet_conv_backward_input")).arg(dz).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(&a[5]).arg(params).arg(&tr).arg(&ti).arg(&sc).arg(&tp).arg(dv).launch(grid(rows * w)) }.expect("wavelet_conv_backward_input");
+        let (gbuf, gld, has) = (gates.map_or(params, |g| g.0), gates.map_or(0, |g| g.1) as i64, gates.is_some() as i32);
+        unsafe { self.stream.launch_builder(self.f("wavelet_conv_backward_input")).arg(dz).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(&a[5]).arg(params).arg(&tr).arg(&ti).arg(&sc).arg(&tp).arg(gbuf).arg(&gld).arg(&has).arg(dv).launch(grid(rows * w)) }.expect("wavelet_conv_backward_input");
     }
 
-    fn wavelet_conv_backward_taps(&self, dz: &CudaSlice<f32>, v: &CudaSlice<f32>, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, w: usize, scales: usize, taps: usize, grads: &mut CudaSlice<f32>, taps_re: usize, taps_im: usize) {
+    fn wavelet_conv_backward_taps(&self, dz: &CudaSlice<f32>, v: &CudaSlice<f32>, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, w: usize, scales: usize, taps: usize, gates: Option<(&CudaSlice<f32>, usize)>, grads: &mut CudaSlice<f32>, taps_re: usize, taps_im: usize) {
         let a = [ld, re_off, im_off, rows, seq_len, w].map(|x| x as i64);
         let (tp, tr, ti) = (taps as i64, taps_re as i64, taps_im as i64);
+        let (gbuf, gld, has) = (gates.map_or(dz, |g| g.0), gates.map_or(0, |g| g.1) as i64, gates.is_some() as i32);
         // Chunks of 256 rows: enough blocks to fill the GPU, few atomics per tap.
         let chunk = 256usize;
         let config = LaunchConfig { grid_dim: ((scales * taps * w.div_ceil(THREADS as usize)) as u32, rows.div_ceil(chunk) as u32, 1), block_dim: (THREADS, 1, 1), shared_mem_bytes: 0 };
         let rpc = chunk as i64;
-        unsafe { self.stream.launch_builder(self.f("wavelet_conv_backward_taps")).arg(dz).arg(v).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(&a[5]).arg(&tp).arg(&rpc).arg(grads).arg(&tr).arg(&ti).launch(config) }.expect("wavelet_conv_backward_taps");
+        unsafe { self.stream.launch_builder(self.f("wavelet_conv_backward_taps")).arg(dz).arg(v).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(&a[5]).arg(&tp).arg(&rpc).arg(gbuf).arg(&gld).arg(&has).arg(grads).arg(&tr).arg(&ti).launch(config) }.expect("wavelet_conv_backward_taps");
+    }
+
+    fn wavelet_conv_backward_gates(&self, dz: &CudaSlice<f32>, v: &CudaSlice<f32>, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, w: usize, params: &CudaSlice<f32>, taps_re: usize, taps_im: usize, scales: usize, taps: usize, gates: (&CudaSlice<f32>, usize), d_gates: &mut CudaSlice<f32>) {
+        let a = [ld, re_off, im_off, rows, seq_len, w].map(|x| x as i64);
+        let (tr, ti, sc, tp, gld) = (taps_re as i64, taps_im as i64, scales as i64, taps as i64, gates.1 as i64);
+        unsafe { self.stream.launch_builder(self.f("wavelet_conv_backward_gates")).arg(dz).arg(v).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(&a[5]).arg(params).arg(&tr).arg(&ti).arg(&sc).arg(&tp).arg(gates.0).arg(&gld).arg(d_gates).launch(per_row(rows)) }.expect("wavelet_conv_backward_gates");
+    }
+
+    fn head_norm(&self, x: &CudaSlice<f32>, rows: usize, heads: usize, hd: usize, eps: f32, params: &CudaSlice<f32>, scale: Option<usize>, y: &mut CudaSlice<f32>, stats: &mut CudaSlice<f32>) {
+        let (h, d, so, has) = (heads as i64, hd as i64, scale.unwrap_or(0) as i64, scale.is_some() as i32);
+        unsafe { self.stream.launch_builder(self.f("head_norm")).arg(x).arg(&h).arg(&d).arg(&eps).arg(params).arg(&so).arg(&has).arg(y).arg(stats).launch(per_row(rows * heads)) }.expect("head_norm");
+    }
+
+    fn head_norm_backward(&self, x: &CudaSlice<f32>, stats: &CudaSlice<f32>, dy: &CudaSlice<f32>, rows: usize, heads: usize, hd: usize, params: &CudaSlice<f32>, scale: Option<usize>, dx: &mut CudaSlice<f32>, grads: &mut CudaSlice<f32>) {
+        let mut scratch = self.scratch.borrow_mut();
+        self.ensure(&mut scratch.floats, rows * 2 * heads);
+        let (h, d, so, has) = (heads as i64, hd as i64, scale.unwrap_or(0) as i64, scale.is_some() as i32);
+        unsafe { self.stream.launch_builder(self.f("head_norm_backward")).arg(x).arg(stats).arg(dy).arg(&h).arg(&d).arg(params).arg(&so).arg(&has).arg(dx).arg(&mut scratch.floats).launch(per_row(rows * heads)) }.expect("head_norm_backward");
+        if let Some(off) = scale {
+            self.column_sums(&scratch.floats, rows, 2 * heads, grads, off);
+        }
+    }
+
+    fn phase_rotate(&self, buf: &mut CudaSlice<f32>, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, base: f32, sign: f32) {
+        let a = [ld, re_off, im_off, rows, seq_len, heads, hd].map(|x| x as i64);
+        unsafe { self.stream.launch_builder(self.f("phase_rotate")).arg(buf).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(&a[5]).arg(&a[6]).arg(&base).arg(&sign).launch(grid(rows * heads * hd)) }.expect("phase_rotate");
     }
 
     fn rms_norm(&self, x: &CudaSlice<f32>, rows: usize, w: usize, eps: f32, params: &CudaSlice<f32>, gamma_off: usize, y: &mut CudaSlice<f32>, stats: &mut CudaSlice<f32>) {

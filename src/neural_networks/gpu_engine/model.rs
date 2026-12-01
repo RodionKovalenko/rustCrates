@@ -36,7 +36,12 @@ pub enum WaveletMixer {
     Hybrid,
     /// Every layer has the mixer as a second branch next to the attention.
     Parallel,
+    /// Two mixer layers per attention layer: attention only in layers 2, 5, 8, ... (counted from 0).
+    Hybrid2,
 }
+
+/// Base of the channel frequencies base^(-j / head_dim) of the value phase (`value_phase`).
+pub const VALUE_PHASE_BASE: f32 = 10000.0;
 
 
 /// Size of the raw token vectors that the wavelet decomposition compresses to the model width.
@@ -89,6 +94,20 @@ pub struct EngineConfig {
     /// Causal complex wavelet mixer (`WaveletMixer`): in place of every second attention or next to every attention.
     #[serde(default)]
     pub wavelet_mixer: WaveletMixer,
+    /// QK norm: the rotated complex queries and keys of every head are divided by their RMS; the queries are then
+    /// multiplied by a learned complex scalar per head (temperature and phase of the Hermitian score). Needs
+    /// `hermitian_scores`.
+    #[serde(default)]
+    pub qk_norm: bool,
+    /// Value phase: V of position s is multiplied by exp(i s f_j), the attention output of position t by
+    /// exp(-i t f_j) (f_j = VALUE_PHASE_BASE^(-j / head_dim) per channel j of a head), so that every weighted value
+    /// carries its relative distance t - s as a phase. Needs `complex_values`.
+    #[serde(default)]
+    pub value_phase: bool,
+    /// Selective wavelet mixer: the scales are weighted per token by gates 2 sigmoid(Re(h Wsel)) (Wsel complex,
+    /// w x scales, initialized 0: all gates 1 at the start).
+    #[serde(default)]
+    pub selective_mixer: bool,
     #[serde(default)]
     pub real: bool,
     /// Tokenizer file the model was trained with (empty: the GPT-NeoX tokenizer of the project).
@@ -100,7 +119,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         // New models: full attention over the sequence, complex values, plain residuals (checkpoints without these
         // fields keep the RM behaviour, see the serde defaults).
-        Self { vocab_size: 50282, width: 256, layers: 12, heads: 4, ffn_hidden: 1024, window: 512, seq_len: 512, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: WaveletMixer::None, real: false, tokenizer: String::new() }
+        Self { vocab_size: 50282, width: 256, layers: 12, heads: 4, ffn_hidden: 1024, window: 512, seq_len: 512, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, real: false, tokenizer: String::new() }
     }
 }
 
@@ -128,7 +147,11 @@ impl EngineConfig {
     /// Features per position of the final hidden states (2w planar complex, w real).
     /// Whether layer `l` has an attention / a wavelet mixer.
     pub fn layer_has_attention(&self, l: usize) -> bool {
-        !(self.wavelet_mixer == WaveletMixer::Hybrid && l % 2 == 1)
+        match self.wavelet_mixer {
+            WaveletMixer::Hybrid => l % 2 == 0,
+            WaveletMixer::Hybrid2 => l % 3 == 2,
+            WaveletMixer::None | WaveletMixer::Parallel => true,
+        }
     }
 
     pub fn layer_has_mixer(&self, l: usize) -> bool {
@@ -136,6 +159,7 @@ impl EngineConfig {
             WaveletMixer::None => false,
             WaveletMixer::Hybrid => l % 2 == 1,
             WaveletMixer::Parallel => true,
+            WaveletMixer::Hybrid2 => l % 3 != 2,
         }
     }
 
@@ -167,6 +191,11 @@ impl EngineConfig {
             "herm-wo-wav-parallel" => Some(Self { hermitian_scores: true, attention_output: true, wavelet_mixer: WaveletMixer::Parallel, ..Self::default() }),
             "herm-wo-all" => Some(Self { hermitian_scores: true, attention_output: true, scaled_init: true, rms_norm: true, tied_head: true, ..Self::default() }),
             "herm-wo-all-wav-hybrid" => Some(Self { wavelet_mixer: WaveletMixer::Hybrid, ..Self::preset("herm-wo-all").unwrap() }),
+            // Round 3, each on herm-wo-all-wav-hybrid: QK norm, value phase, selective mixer, two mixers per attention.
+            "herm-wo-all-wav-hybrid-qknorm" => Some(Self { qk_norm: true, ..Self::preset("herm-wo-all-wav-hybrid").unwrap() }),
+            "herm-wo-all-wav-hybrid-vphase" => Some(Self { value_phase: true, ..Self::preset("herm-wo-all-wav-hybrid").unwrap() }),
+            "herm-wo-all-wav-hybrid-selective" => Some(Self { selective_mixer: true, ..Self::preset("herm-wo-all-wav-hybrid").unwrap() }),
+            "herm-wo-all-wav-hybrid2" => Some(Self { wavelet_mixer: WaveletMixer::Hybrid2, ..Self::preset("herm-wo-all").unwrap() }),
             // Real transformer with about the parameters of the complex model (21 M in the layers, 63 M in total).
             "real" => Some(Self { width: 384, heads: 6, ffn_hidden: 1024, complex_values: false, real: true, ..Self::default() }),
             _ => None,
@@ -229,6 +258,8 @@ pub struct LayerOffsets {
     pub ctl_k: usize,
     /// Attention output projection (w x w), with `attention_output`.
     pub wo: Option<ComplexWeight>,
+    /// Complex query scale per head of the QK norm: [re (heads) | im (heads)].
+    pub qk_scale: Option<usize>,
     /// Wavelet mixer of the layer.
     pub mixer: Option<MixerOffsets>,
     pub ffn_norm: NormOffsets,
@@ -249,6 +280,8 @@ pub struct MixerOffsets {
     pub taps_im: usize,
     /// Output projection, w x w.
     pub wo: ComplexWeight,
+    /// Scale gates of the selective mixer, w x scales (only the real part of h Wsel is used).
+    pub wsel: Option<ComplexWeight>,
 }
 
 #[derive(Clone, Debug)]
@@ -311,13 +344,18 @@ impl Layout {
             };
             assert!(!c.attention_output || c.complex_values, "attention_output needs complex_values");
             let wo = (c.attention_output && attention).then(|| complex(&mut add, &format!("layer{l}.attention.wo"), w, w));
+            assert!(!c.qk_norm || c.hermitian_scores, "qk_norm needs hermitian_scores");
+            assert!(!c.value_phase || c.complex_values, "value_phase needs complex_values");
+            assert!(!c.selective_mixer || c.wavelet_mixer != WaveletMixer::None, "selective_mixer needs a wavelet mixer");
+            let qk_scale = (c.qk_norm && attention).then(|| add(format!("layer{l}.attention.qk_scale"), vec![2, c.heads]));
             assert!(c.wavelet_mixer == WaveletMixer::None || (c.complex_values && c.standard_residual), "the wavelet mixer needs complex_values and standard_residual");
             let mixer = c.layer_has_mixer(l).then(|| {
                 let wvg = complex(&mut add, &format!("layer{l}.mixer.wvg"), w, 2 * w);
                 let taps_re = add(format!("layer{l}.mixer.taps.re"), vec![WAVELET_SCALES, WAVELET_TAPS, w]);
                 let taps_im = add(format!("layer{l}.mixer.taps.im"), vec![WAVELET_SCALES, WAVELET_TAPS, w]);
                 let wo = complex(&mut add, &format!("layer{l}.mixer.wo"), w, w);
-                MixerOffsets { wvg, taps_re, taps_im, wo }
+                let wsel = c.selective_mixer.then(|| complex(&mut add, &format!("layer{l}.mixer.wsel"), w, WAVELET_SCALES));
+                MixerOffsets { wvg, taps_re, taps_im, wo, wsel }
             });
             let ffn_norm = norm(&mut add, &format!("layer{l}.ffn.norm"));
             let w1 = complex(&mut add, &format!("layer{l}.ffn.w_1"), w, 2 * hf);
@@ -326,7 +364,7 @@ impl Layout {
             let w2 = complex(&mut add, &format!("layer{l}.ffn.w_2"), hf, w);
             let b2 = add(format!("layer{l}.ffn.b_2.re"), vec![w]);
             add(format!("layer{l}.ffn.b_2.im"), vec![w]);
-            layers.push(LayerOffsets { attention_norm, wqkv, ctl_q, ctl_k, wo, mixer, ffn_norm, w1, b1, w2, b2 });
+            layers.push(LayerOffsets { attention_norm, wqkv, ctl_q, ctl_k, wo, qk_scale, mixer, ffn_norm, w1, b1, w2, b2 });
         }
         let final_norm = c.standard_residual.then(|| norm(&mut add, "final_norm"));
         let (ctl, head) = if c.tied_head { (0, 0) } else { (add("ctl".into(), vec![2 * w, w]), add("head".into(), vec![w, c.vocab_size])) };
@@ -441,6 +479,10 @@ pub fn initial_parameters(c: &EngineConfig, layout: &Layout, seed: u64) -> Vec<f
             xavier(hd, hd, &mut p[l.ctl_q..l.ctl_q + c.heads * 2 * hd * hd], &mut rng);
             xavier(hd, hd, &mut p[l.ctl_k..l.ctl_k + c.heads * 2 * hd * hd], &mut rng);
         }
+        if let Some(off) = l.qk_scale {
+            // c_h = 1 (the selective mixer's Wsel stays 0: all gates 1).
+            p[off..off + c.heads].fill(1.0);
+        }
         if let Some(wo) = l.wo {
             xavier(w, w, &mut p[wo.re..wo.re + w * w], &mut rng);
             xavier(w, w, &mut p[wo.im..wo.im + w * w], &mut rng);
@@ -474,6 +516,11 @@ struct LayerActivations<B: Backend> {
     qkv: B::Buf,
     qh: B::Buf,
     kh: B::Buf,
+    /// Rotated queries / keys before the QK norm and their 1 / RMS per head (with `qk_norm`).
+    qraw: B::Buf,
+    kraw: B::Buf,
+    stats_q: B::Buf,
+    stats_k: B::Buf,
     qr: B::Buf,
     kr: B::Buf,
     probs: B::Buf,
@@ -483,6 +530,8 @@ struct LayerActivations<B: Backend> {
     /// Wavelet mixer: [vr | gr | vi | gi] = h Wvg, the same with z in place of v, u = z * silu(g), u Wo.
     vg: B::Buf,
     cg: B::Buf,
+    /// Gate pre-activations of the selective mixer, planar rows [re | im] of `WAVELET_SCALES` (only re is used).
+    sel: B::Buf,
     u: B::Buf,
     mix_o: B::Buf,
     mid: B::Buf,
@@ -526,6 +575,11 @@ struct Workspace<B: Backend> {
     d_kr: B::Buf,
     d_qh: B::Buf,
     d_kh: B::Buf,
+    /// QK norm backward: gradient of the rotated queries / keys before the norm.
+    d_hn: B::Buf,
+    /// Selective mixer: gradient of the gate pre-activations and its contribution to dh.
+    d_sel: B::Buf,
+    d_sel_h: B::Buf,
 }
 
 /// Token positions per head chunk: the logits of a chunk (`chunk x vocab`) are the largest buffer.
@@ -542,6 +596,7 @@ struct LayerBlocks<B: Backend> {
     wo: Option<B::Buf>,
     wvg: Option<B::Buf>,
     mixer_wo: Option<B::Buf>,
+    wsel: Option<B::Buf>,
 }
 
 pub struct Model<B: Backend> {
@@ -581,6 +636,7 @@ impl<B: Backend> Model<B> {
                 wo: l.wo.as_ref().map(block),
                 wvg: l.mixer.as_ref().map(|m| block(&m.wvg)),
                 mixer_wo: l.mixer.as_ref().map(|m| block(&m.wo)),
+                wsel: l.mixer.as_ref().and_then(|m| m.wsel.as_ref()).map(block),
             })
             .collect();
         let largest = layout.layers.iter().flat_map(Self::block_weights).map(|c| 4 * c.k * c.n).max().unwrap_or(1);
@@ -597,6 +653,7 @@ impl<B: Backend> Model<B> {
         weights.extend(l.wo);
         if let Some(m) = l.mixer {
             weights.extend([m.wvg, m.wo]);
+            weights.extend(m.wsel);
         }
         weights
     }
@@ -619,6 +676,9 @@ impl<B: Backend> Model<B> {
             }
             if let (Some(m), Some(bl)) = (&l.mixer, &mut blocks.mixer_wo) {
                 build(&m.wo, bl);
+            }
+            if let (Some(wt), Some(bl)) = (l.mixer.as_ref().and_then(|m| m.wsel.as_ref()), &mut blocks.wsel) {
+                build(wt, bl);
             }
         }
     }
@@ -648,6 +708,10 @@ impl<B: Backend> Model<B> {
                 qkv: z(rows * 6 * w),
                 qh: z(rows * 2 * w),
                 kh: z(rows * 2 * w),
+                qraw: z(if c.qk_norm { rows * 2 * w } else { 1 }),
+                kraw: z(if c.qk_norm { rows * 2 * w } else { 1 }),
+                stats_q: z(if c.qk_norm { rows * c.heads } else { 1 }),
+                stats_k: z(if c.qk_norm { rows * c.heads } else { 1 }),
                 qr: z(rows * w),
                 kr: z(rows * w),
                 probs: z(batch * c.heads * t * t),
@@ -655,6 +719,7 @@ impl<B: Backend> Model<B> {
                 att_o: z(if c.attention_output { rows * 2 * w } else { 1 }),
                 vg: z(if mixer { rows * 4 * w } else { 1 }),
                 cg: z(if mixer { rows * 4 * w } else { 1 }),
+                sel: z(if c.selective_mixer { rows * 2 * WAVELET_SCALES } else { 1 }),
                 u: z(if mixer { rows * 2 * w } else { 1 }),
                 mix_o: z(if mixer { rows * 2 * w } else { 1 }),
                 mid: z(rows * 2 * w),
@@ -695,6 +760,9 @@ impl<B: Backend> Model<B> {
             d_kr: z(rows * w),
             d_qh: z(rows * 2 * w),
             d_kh: z(rows * 2 * w),
+            d_hn: z(if c.qk_norm { rows * 2 * w } else { 1 }),
+            d_sel: z(if c.selective_mixer { rows * 2 * WAVELET_SCALES } else { 1 }),
+            d_sel_h: z(if c.selective_mixer { rows * 2 * w } else { 1 }),
         }
     }
 
@@ -845,8 +913,20 @@ impl<B: Backend> Model<B> {
         b.layer_norm(&a.input, rows, w, NORM_EPSILON, !c.rms_norm, &self.params, lo.attention_norm.gamma, lo.attention_norm.beta, &mut a.h1, &mut a.stats1);
         if let Some(wqkv) = &blk.wqkv {
             b.gemm(&Gemm::new(rows, 6 * w, 2 * w, false, false), &a.h1, wqkv, &mut a.qkv);
-            b.rope_to_heads(&a.qkv, 6 * w, 0, 3 * w, rows, t, heads, hd, c.rope(), &mut a.qh);
-            b.rope_to_heads(&a.qkv, 6 * w, w, 4 * w, rows, t, heads, hd, c.rope(), &mut a.kh);
+            if c.qk_norm {
+                // Rotate, then divide every head by its RMS (rotations keep the RMS); the queries get the scale c_h.
+                b.rope_to_heads(&a.qkv, 6 * w, 0, 3 * w, rows, t, heads, hd, c.rope(), &mut a.qraw);
+                b.rope_to_heads(&a.qkv, 6 * w, w, 4 * w, rows, t, heads, hd, c.rope(), &mut a.kraw);
+                b.head_norm(&a.qraw, rows, heads, hd, NORM_EPSILON, &self.params, lo.qk_scale, &mut a.qh, &mut a.stats_q);
+                b.head_norm(&a.kraw, rows, heads, hd, NORM_EPSILON, &self.params, None, &mut a.kh, &mut a.stats_k);
+            } else {
+                b.rope_to_heads(&a.qkv, 6 * w, 0, 3 * w, rows, t, heads, hd, c.rope(), &mut a.qh);
+                b.rope_to_heads(&a.qkv, 6 * w, w, 4 * w, rows, t, heads, hd, c.rope(), &mut a.kh);
+            }
+            if c.value_phase {
+                // V_s *= exp(i s f_j) (in place: the attention and its backward pass use the rotated values).
+                b.phase_rotate(&mut a.qkv, 6 * w, 2 * w, 5 * w, rows, t, heads, hd, VALUE_PHASE_BASE, 1.0);
+            }
             if c.hermitian_scores {
                 // Re(q conj(k)) = [qr | qi] . [kr | ki]: the head-planar rows (2hd per head) directly.
                 let scale = 1.0 / ((2.0 * hd as f64).sqrt() + 1e-12) as f32;
@@ -875,6 +955,10 @@ impl<B: Backend> Model<B> {
                     b.gemm(&g, &a.probs, &a.qkv, &mut a.att);
                 }
             }
+            if c.value_phase {
+                // out_t *= exp(-i t f_j): every value now carries the phase of its distance t - s.
+                b.phase_rotate(&mut a.att, 2 * w, 0, w, rows, t, heads, hd, VALUE_PHASE_BASE, -1.0);
+            }
             if let Some(wo) = &blk.wo {
                 b.gemm(&Gemm::new(rows, 2 * w, 2 * w, false, false), &a.att, wo, &mut a.att_o);
             }
@@ -892,7 +976,12 @@ impl<B: Backend> Model<B> {
             // [v | g] = h Wvg as planar rows [vr | gr | vi | gi]; z = wavelet conv of v in place of v; u = z * silu(g).
             b.gemm(&Gemm::new(rows, 4 * w, 2 * w, false, false), &a.h1, wvg, &mut a.vg);
             b.copy(&a.vg, 0, &mut a.cg, 0, rows * 4 * w);
-            b.wavelet_conv(&a.vg, 4 * w, 0, 2 * w, rows, t, w, &self.params, m.taps_re, m.taps_im, WAVELET_SCALES, WAVELET_TAPS, &mut a.cg);
+            if let Some(wsel) = &blk.wsel {
+                // Gate pre-activations Re(h Wsel) per scale (planar rows; the imaginary part is not used).
+                b.gemm(&Gemm::new(rows, 2 * WAVELET_SCALES, 2 * w, false, false), &a.h1, wsel, &mut a.sel);
+            }
+            let gates = blk.wsel.is_some().then_some((&a.sel, 2 * WAVELET_SCALES));
+            b.wavelet_conv(&a.vg, 4 * w, 0, 2 * w, rows, t, w, &self.params, m.taps_re, m.taps_im, WAVELET_SCALES, WAVELET_TAPS, gates, &mut a.cg);
             b.gated(&a.cg, rows, w, &mut a.u);
             b.gemm(&Gemm::new(rows, 2 * w, 2 * w, false, false), &a.u, mixer_wo, &mut a.mix_o);
             b.axpy(beta, &a.mix_o, &mut a.mid, rows * 2 * w);
@@ -1027,6 +1116,10 @@ impl<B: Backend> Model<B> {
                 } else {
                     b.real_part_scaled(&ws.dx, rows, w, beta, &mut ws.d_att);
                 }
+                if c.value_phase {
+                    // Back through out_t *= exp(-i t f): multiply by the conjugate phase.
+                    b.phase_rotate(&mut ws.d_att, 2 * w, 0, w, rows, t, heads, hd, VALUE_PHASE_BASE, 1.0);
+                }
                 b.fill(&mut ws.d_qkv, 0, rows * 6 * w, 0.0);
                 for s in 0..batch {
                     for part in 0..aw / w {
@@ -1040,6 +1133,10 @@ impl<B: Backend> Model<B> {
                         let g = Gemm::new(t, hd, t, true, false).ld(t, aw, 6 * w).offsets(s * heads * t * t, s * t * aw + part * w, v_off).batched(heads, t * t, hd, hd);
                         b.gemm(&g, &a.probs, &ws.d_att, &mut ws.d_qkv);
                     }
+                }
+                if c.value_phase {
+                    // dV = d(rotated V) exp(-i s f).
+                    b.phase_rotate(&mut ws.d_qkv, 6 * w, 2 * w, 5 * w, rows, t, heads, hd, VALUE_PHASE_BASE, -1.0);
                 }
                 b.softmax_window_backward(&a.probs, &mut ws.d_probs, batch * heads, t);
                 if c.hermitian_scores {
@@ -1067,8 +1164,15 @@ impl<B: Backend> Model<B> {
                         b.gemm(&g, d_real, &self.params, d_heads);
                     }
                 }
-                b.rope_from_heads(&ws.d_qh, rows, t, heads, hd, c.rope(), &mut ws.d_qkv, 6 * w, 0, 3 * w);
-                b.rope_from_heads(&ws.d_kh, rows, t, heads, hd, c.rope(), &mut ws.d_qkv, 6 * w, w, 4 * w);
+                if c.qk_norm {
+                    b.head_norm_backward(&a.qraw, &a.stats_q, &ws.d_qh, rows, heads, hd, &self.params, lo.qk_scale, &mut ws.d_hn, &mut self.grads);
+                    b.rope_from_heads(&ws.d_hn, rows, t, heads, hd, c.rope(), &mut ws.d_qkv, 6 * w, 0, 3 * w);
+                    b.head_norm_backward(&a.kraw, &a.stats_k, &ws.d_kh, rows, heads, hd, &self.params, None, &mut ws.d_hn, &mut self.grads);
+                    b.rope_from_heads(&ws.d_hn, rows, t, heads, hd, c.rope(), &mut ws.d_qkv, 6 * w, w, 4 * w);
+                } else {
+                    b.rope_from_heads(&ws.d_qh, rows, t, heads, hd, c.rope(), &mut ws.d_qkv, 6 * w, 0, 3 * w);
+                    b.rope_from_heads(&ws.d_kh, rows, t, heads, hd, c.rope(), &mut ws.d_qkv, 6 * w, w, 4 * w);
+                }
                 Self::linear_backward(b, &a.h1, &ws.d_qkv, wqkv_block, wqkv, rows, &mut self.block_grad, &mut self.grads, &mut ws.dtmp);
             }
             if let (Some(m), Some(wvg), Some(mixer_wo)) = (lo.mixer, &blk.wvg, &blk.mixer_wo) {
@@ -1078,9 +1182,17 @@ impl<B: Backend> Model<B> {
                 Self::linear_backward(b, &a.u, &ws.d_mo, mixer_wo, m.wo, rows, &mut self.block_grad, &mut self.grads, &mut ws.d_u);
                 b.gated_backward(&a.cg, &ws.d_u, rows, w, &mut ws.d_cg);
                 b.copy(&ws.d_cg, 0, &mut ws.d_vg, 0, rows * 4 * w);
-                b.wavelet_conv_backward_input(&ws.d_cg, 4 * w, 0, 2 * w, rows, t, w, &self.params, m.taps_re, m.taps_im, WAVELET_SCALES, WAVELET_TAPS, &mut ws.d_vg);
-                b.wavelet_conv_backward_taps(&ws.d_cg, &a.vg, 4 * w, 0, 2 * w, rows, t, w, WAVELET_SCALES, WAVELET_TAPS, &mut self.grads, m.taps_re, m.taps_im);
+                let gates = blk.wsel.is_some().then_some((&a.sel, 2 * WAVELET_SCALES));
+                b.wavelet_conv_backward_input(&ws.d_cg, 4 * w, 0, 2 * w, rows, t, w, &self.params, m.taps_re, m.taps_im, WAVELET_SCALES, WAVELET_TAPS, gates, &mut ws.d_vg);
+                b.wavelet_conv_backward_taps(&ws.d_cg, &a.vg, 4 * w, 0, 2 * w, rows, t, w, WAVELET_SCALES, WAVELET_TAPS, gates, &mut self.grads, m.taps_re, m.taps_im);
                 Self::linear_backward(b, &a.h1, &ws.d_vg, wvg, m.wvg, rows, &mut self.block_grad, &mut self.grads, &mut ws.d_mo);
+                if let (Some(wsel), Some(wsel_block)) = (m.wsel, &blk.wsel) {
+                    // Gates: d(pre-activation) into the real part, 0 in the imaginary part; then back through Wsel.
+                    b.fill(&mut ws.d_sel, 0, rows * 2 * WAVELET_SCALES, 0.0);
+                    b.wavelet_conv_backward_gates(&ws.d_cg, &a.vg, 4 * w, 0, 2 * w, rows, t, w, &self.params, m.taps_re, m.taps_im, WAVELET_SCALES, WAVELET_TAPS, (&a.sel, 2 * WAVELET_SCALES), &mut ws.d_sel);
+                    Self::linear_backward(b, &a.h1, &ws.d_sel, wsel_block, wsel, rows, &mut self.block_grad, &mut self.grads, &mut ws.d_sel_h);
+                    b.axpy(1.0, &ws.d_sel_h, &mut ws.d_mo, rows * 2 * w);
+                }
                 if lo.wqkv.is_some() {
                     b.axpy(1.0, &ws.d_mo, &mut ws.dtmp, rows * 2 * w);
                 } else {

@@ -201,19 +201,42 @@ pub trait Backend {
     fn rope_rows(&self, src: &Self::Buf, src_ld: usize, src_off: usize, rows: usize, seq_len: usize, heads: usize, head_dim: usize, rope: Rope, sign: f32, dst: &mut Self::Buf, dst_ld: usize, dst_off: usize);
 
     /// Causal dilated wavelet convolution of complex values: for every row r (position t = r % seq_len) and
-    /// channel j < w, `z[r, j] = sum_s sum_k c[s, k, j] * v[r - k 2^s, j]` over `scales` scales and `taps` taps,
-    /// terms reaching before the start of the sequence left out. v and z are complex with the real part at column
-    /// `re_off + j` and the imaginary part at `im_off + j` of rows of stride `ld` (the same for src and dst); the taps
-    /// c are planar in `params` (`taps_re` / `taps_im`, each scales x taps x w).
+    /// channel j < w, `z[r, j] = sum_s g[r, s] sum_k c[s, k, j] * v[r - k 2^s, j]` over `scales` scales and `taps`
+    /// taps, terms reaching before the start of the sequence left out. v and z are complex with the real part at
+    /// column `re_off + j` and the imaginary part at `im_off + j` of rows of stride `ld` (the same for src and dst);
+    /// the taps c are planar in `params` (`taps_re` / `taps_im`, each scales x taps x w). The scale gates
+    /// `g[r, s] = 2 sigmoid(a[r, s])` come from the pre-activations `a[r * gate_ld + s]` of `gates = Some((a, gate_ld))`
+    /// (selective mixer); `None`: g = 1.
     #[allow(clippy::too_many_arguments)]
-    fn wavelet_conv(&self, v: &Self::Buf, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, w: usize, params: &Self::Buf, taps_re: usize, taps_im: usize, scales: usize, taps: usize, z: &mut Self::Buf);
-    /// Input gradient of `wavelet_conv`: `dv[r, j] = sum_s sum_k dz[r + k 2^s, j] conj(c[s, k, j])` (within the
-    /// sequence); writes the v columns of `dv` (same layout).
+    fn wavelet_conv(&self, v: &Self::Buf, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, w: usize, params: &Self::Buf, taps_re: usize, taps_im: usize, scales: usize, taps: usize, gates: Option<(&Self::Buf, usize)>, z: &mut Self::Buf);
+    /// Input gradient of `wavelet_conv`: `dv[r, j] = sum_s sum_k g[r + k 2^s, s] dz[r + k 2^s, j] conj(c[s, k, j])`
+    /// (within the sequence); writes the v columns of `dv` (same layout).
     #[allow(clippy::too_many_arguments)]
-    fn wavelet_conv_backward_input(&self, dz: &Self::Buf, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, w: usize, params: &Self::Buf, taps_re: usize, taps_im: usize, scales: usize, taps: usize, dv: &mut Self::Buf);
-    /// Tap gradient of `wavelet_conv`: `grads[c[s, k, j]] += sum_r dz[r, j] conj(v[r - k 2^s, j])`.
+    fn wavelet_conv_backward_input(&self, dz: &Self::Buf, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, w: usize, params: &Self::Buf, taps_re: usize, taps_im: usize, scales: usize, taps: usize, gates: Option<(&Self::Buf, usize)>, dv: &mut Self::Buf);
+    /// Tap gradient of `wavelet_conv`: `grads[c[s, k, j]] += sum_r g[r, s] dz[r, j] conj(v[r - k 2^s, j])`.
     #[allow(clippy::too_many_arguments)]
-    fn wavelet_conv_backward_taps(&self, dz: &Self::Buf, v: &Self::Buf, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, w: usize, scales: usize, taps: usize, grads: &mut Self::Buf, taps_re: usize, taps_im: usize);
+    fn wavelet_conv_backward_taps(&self, dz: &Self::Buf, v: &Self::Buf, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, w: usize, scales: usize, taps: usize, gates: Option<(&Self::Buf, usize)>, grads: &mut Self::Buf, taps_re: usize, taps_im: usize);
+    /// Gate gradient of `wavelet_conv`: `d_gates[r * gate_ld + s] = g'(a) sum_j Re(dz[r, j] conj(y_s[r, j]))` with
+    /// `y_s = sum_k c[s, k] v[r - k 2^s]` and `g' = g (1 - g / 2)`; other columns of `d_gates` untouched.
+    #[allow(clippy::too_many_arguments)]
+    fn wavelet_conv_backward_gates(&self, dz: &Self::Buf, v: &Self::Buf, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, w: usize, params: &Self::Buf, taps_re: usize, taps_im: usize, scales: usize, taps: usize, gates: (&Self::Buf, usize), d_gates: &mut Self::Buf);
+
+    /// Norm of the complex heads (QK norm): `x` and `y` head-planar (row stride 2 heads hd, head h at h 2 hd:
+    /// `[re | im]`); every head vector is divided by its RMS (`sqrt(mean_j |x_j|^2 + eps)`, no mean subtracted) and,
+    /// with `scale = Some(off)`, multiplied by the complex scalar `c_h = params[off + h] + i params[off + heads + h]`.
+    /// `stats[r * heads + h]` = 1 / RMS.
+    #[allow(clippy::too_many_arguments)]
+    fn head_norm(&self, x: &Self::Buf, rows: usize, heads: usize, hd: usize, eps: f32, params: &Self::Buf, scale: Option<usize>, y: &mut Self::Buf, stats: &mut Self::Buf);
+    /// Backward pass of `head_norm`: writes `dx`; with a scale, `grads[off + h] (+ i grads[off + heads + h]) +=
+    /// sum dy conj(x_hat)`.
+    #[allow(clippy::too_many_arguments)]
+    fn head_norm_backward(&self, x: &Self::Buf, stats: &Self::Buf, dy: &Self::Buf, rows: usize, heads: usize, hd: usize, params: &Self::Buf, scale: Option<usize>, dx: &mut Self::Buf, grads: &mut Self::Buf);
+
+    /// Position phase of complex values, in place: the value at columns `re_off + c` / `im_off + c` (c = h hd + j <
+    /// heads hd) of row r (stride `ld`) is multiplied by `exp(i sign (r % seq_len) base^(-j / hd))`. `sign` -1 undoes
+    /// sign +1 (and is its backward pass).
+    #[allow(clippy::too_many_arguments)]
+    fn phase_rotate(&self, buf: &mut Self::Buf, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, base: f32, sign: f32);
 
     /// Softmax cross-entropy of `rows x vocab` logits against `targets[t_off ..]`: returns the summed loss and
     /// replaces the logits by `scale * (softmax - onehot)` (the gradient of `scale * loss`). Rows whose target is

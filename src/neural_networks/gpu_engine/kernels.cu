@@ -434,28 +434,37 @@ extern "C" __global__ void rope_rows(const float* src, i64 src_ld, i64 src_off, 
 
 // ── Wavelet mixer: causal dilated complex convolution (dilation 2^s per scale) ──
 
+// Scale gate 2 sigmoid(a[r, s]) of the selective mixer (1 without gates).
+__device__ __forceinline__ float gate_at(const float* gates, i64 gate_ld, int has_gates, i64 r, i64 s) {
+    return has_gates ? 2.0f * sigmoid_f(gates[r * gate_ld + s]) : 1.0f;
+}
+
 // One thread per (row, channel).
-extern "C" __global__ void wavelet_conv(const float* v, i64 ld, i64 re_off, i64 im_off, i64 rows, i64 seq_len, i64 w, const float* params, i64 taps_re, i64 taps_im, i64 scales, i64 taps, float* z) {
+extern "C" __global__ void wavelet_conv(const float* v, i64 ld, i64 re_off, i64 im_off, i64 rows, i64 seq_len, i64 w, const float* params, i64 taps_re, i64 taps_im, i64 scales, i64 taps, const float* gates, i64 gate_ld, int has_gates, float* z) {
     GRID_STRIDE(idx, rows * w) {
         i64 r = idx / w, j = idx % w, t = r % seq_len;
         float ar = 0.0f, ai = 0.0f;
         for (i64 s = 0; s < scales; s++) {
+            float pr = 0.0f, pi = 0.0f;
             for (i64 k = 0; k < taps; k++) {
                 i64 lag = k << s;
                 if (lag > t) break;
                 i64 src = (r - lag) * ld, c = (s * taps + k) * w + j;
                 float cr = params[taps_re + c], ci = params[taps_im + c];
                 float vr = v[src + re_off + j], vi = v[src + im_off + j];
-                ar += cr * vr - ci * vi;
-                ai += cr * vi + ci * vr;
+                pr += cr * vr - ci * vi;
+                pi += cr * vi + ci * vr;
             }
+            float g = gate_at(gates, gate_ld, has_gates, r, s);
+            ar += g * pr;
+            ai += g * pi;
         }
         z[r * ld + re_off + j] = ar;
         z[r * ld + im_off + j] = ai;
     }
 }
 
-extern "C" __global__ void wavelet_conv_backward_input(const float* dz, i64 ld, i64 re_off, i64 im_off, i64 rows, i64 seq_len, i64 w, const float* params, i64 taps_re, i64 taps_im, i64 scales, i64 taps, float* dv) {
+extern "C" __global__ void wavelet_conv_backward_input(const float* dz, i64 ld, i64 re_off, i64 im_off, i64 rows, i64 seq_len, i64 w, const float* params, i64 taps_re, i64 taps_im, i64 scales, i64 taps, const float* gates, i64 gate_ld, int has_gates, float* dv) {
     GRID_STRIDE(idx, rows * w) {
         i64 r = idx / w, j = idx % w, t = r % seq_len;
         float ar = 0.0f, ai = 0.0f;
@@ -464,8 +473,9 @@ extern "C" __global__ void wavelet_conv_backward_input(const float* dz, i64 ld, 
                 i64 lag = k << s;
                 if (t + lag >= seq_len) break;
                 i64 src = (r + lag) * ld, c = (s * taps + k) * w + j;
+                float g = gate_at(gates, gate_ld, has_gates, r + lag, s);
                 float cr = params[taps_re + c], ci = params[taps_im + c];
-                float gr = dz[src + re_off + j], gi = dz[src + im_off + j];
+                float gr = g * dz[src + re_off + j], gi = g * dz[src + im_off + j];
                 ar += gr * cr + gi * ci;
                 ai += gi * cr - gr * ci;
             }
@@ -477,7 +487,7 @@ extern "C" __global__ void wavelet_conv_backward_input(const float* dz, i64 ld, 
 
 // Grid (scales * taps * ceil(w / blockDim), row chunks): a thread per channel j (coalesced reads along j) sums its
 // chunk of rows and adds the result atomically.
-extern "C" __global__ void wavelet_conv_backward_taps(const float* dz, const float* v, i64 ld, i64 re_off, i64 im_off, i64 rows, i64 seq_len, i64 w, i64 taps, i64 rows_per_chunk, float* grads, i64 taps_re, i64 taps_im) {
+extern "C" __global__ void wavelet_conv_backward_taps(const float* dz, const float* v, i64 ld, i64 re_off, i64 im_off, i64 rows, i64 seq_len, i64 w, i64 taps, i64 rows_per_chunk, const float* gates, i64 gate_ld, int has_gates, float* grads, i64 taps_re, i64 taps_im) {
     i64 blocks_per_tap = (w + blockDim.x - 1) / blockDim.x;
     i64 tap = blockIdx.x / blocks_per_tap;
     i64 j = (blockIdx.x % blocks_per_tap) * blockDim.x + threadIdx.x;
@@ -487,11 +497,104 @@ extern "C" __global__ void wavelet_conv_backward_taps(const float* dz, const flo
     float ar = 0.0f, ai = 0.0f;
     for (i64 r = r0; r < r1; r++) {
         if (r % seq_len < lag) continue;
-        float gr = dz[r * ld + re_off + j], gi = dz[r * ld + im_off + j];
+        float g = gate_at(gates, gate_ld, has_gates, r, s);
+        float gr = g * dz[r * ld + re_off + j], gi = g * dz[r * ld + im_off + j];
         float vr = v[(r - lag) * ld + re_off + j], vi = v[(r - lag) * ld + im_off + j];
         ar += gr * vr + gi * vi;
         ai += gi * vr - gr * vi;
     }
     atomicAdd(grads + taps_re + tap * w + j, ar);
     atomicAdd(grads + taps_im + tap * w + j, ai);
+}
+
+// One block per row: for every scale s, d_gates[r, s] = g'(a) sum_j Re(dz conj(y_s)), y_s = sum_k c[s, k] v[r - k 2^s].
+extern "C" __global__ void wavelet_conv_backward_gates(const float* dz, const float* v, i64 ld, i64 re_off, i64 im_off, i64 rows, i64 seq_len, i64 w, const float* params, i64 taps_re, i64 taps_im, i64 scales, i64 taps, const float* gates, i64 gate_ld, float* d_gates) {
+    __shared__ float shared[32];
+    i64 r = blockIdx.x, t = r % seq_len;
+    for (i64 s = 0; s < scales; s++) {
+        float dot = 0.0f;
+        for (i64 j = threadIdx.x; j < w; j += blockDim.x) {
+            float yr = 0.0f, yi = 0.0f;
+            for (i64 k = 0; k < taps; k++) {
+                i64 lag = k << s;
+                if (lag > t) break;
+                i64 src = (r - lag) * ld, c = (s * taps + k) * w + j;
+                float cr = params[taps_re + c], ci = params[taps_im + c];
+                float vr = v[src + re_off + j], vi = v[src + im_off + j];
+                yr += cr * vr - ci * vi;
+                yi += cr * vi + ci * vr;
+            }
+            dot += dz[r * ld + re_off + j] * yr + dz[r * ld + im_off + j] * yi;
+        }
+        float total = block_sum(dot, shared);
+        if (threadIdx.x == 0) {
+            float g = gate_at(gates, gate_ld, 1, r, s);
+            d_gates[r * gate_ld + s] = total * g * (1.0f - 0.5f * g);
+        }
+    }
+}
+
+// ── QK norm and value phase ──
+
+// One block per (row, head) b: y = c_h x / rms(x) over the head's hd complex values (head-planar [re | im]).
+extern "C" __global__ void head_norm(const float* x, i64 heads, i64 hd, float eps, const float* params, i64 scale_off, int has_scale, float* y, float* stats) {
+    __shared__ float shared[32];
+    i64 b = blockIdx.x, h = b % heads;
+    const float* xb = x + b * 2 * hd;
+    float v = 0.0f;
+    for (i64 j = threadIdx.x; j < 2 * hd; j += blockDim.x) v += xb[j] * xb[j];
+    float rstd = rsqrtf(block_sum(v, shared) / hd + eps);
+    float cr = has_scale ? params[scale_off + h] : 1.0f, ci = has_scale ? params[scale_off + heads + h] : 0.0f;
+    for (i64 j = threadIdx.x; j < hd; j += blockDim.x) {
+        float nr = xb[j] * rstd, ni = xb[hd + j] * rstd;
+        y[b * 2 * hd + j] = cr * nr - ci * ni;
+        y[b * 2 * hd + hd + j] = cr * ni + ci * nr;
+    }
+    if (threadIdx.x == 0) stats[b] = rstd;
+}
+
+// One block per (row, head): dx = (dn - n sum(dn . n) / hd) rstd with dn = conj(c) dy; the scale gradient
+// sum dy conj(n) of the block goes to row_grads[row * 2 heads + h] (re) and [.. + heads + h] (im).
+extern "C" __global__ void head_norm_backward(const float* x, const float* stats, const float* dy, i64 heads, i64 hd, const float* params, i64 scale_off, int has_scale, float* dx, float* row_grads) {
+    __shared__ float shared[32];
+    i64 b = blockIdx.x, h = b % heads, r = b / heads;
+    const float* xb = x + b * 2 * hd;
+    const float* g = dy + b * 2 * hd;
+    float rstd = stats[b];
+    float cr = has_scale ? params[scale_off + h] : 1.0f, ci = has_scale ? params[scale_off + heads + h] : 0.0f;
+    float s = 0.0f, ar = 0.0f, ai = 0.0f;
+    for (i64 j = threadIdx.x; j < hd; j += blockDim.x) {
+        float gr = g[j], gi = g[hd + j];
+        float dnr = gr * cr + gi * ci, dni = gi * cr - gr * ci;
+        float nr = xb[j] * rstd, ni = xb[hd + j] * rstd;
+        s += dnr * nr + dni * ni;
+        ar += gr * nr + gi * ni;
+        ai += gi * nr - gr * ni;
+    }
+    float c = block_sum(s, shared) / hd;
+    float sum_r = block_sum(ar, shared), sum_i = block_sum(ai, shared);
+    for (i64 j = threadIdx.x; j < hd; j += blockDim.x) {
+        float gr = g[j], gi = g[hd + j];
+        float dnr = gr * cr + gi * ci, dni = gi * cr - gr * ci;
+        float nr = xb[j] * rstd, ni = xb[hd + j] * rstd;
+        dx[b * 2 * hd + j] = (dnr - nr * c) * rstd;
+        dx[b * 2 * hd + hd + j] = (dni - ni * c) * rstd;
+    }
+    if (threadIdx.x == 0 && has_scale) {
+        row_grads[r * 2 * heads + h] = sum_r;
+        row_grads[r * 2 * heads + heads + h] = sum_i;
+    }
+}
+
+// One thread per (row, head, channel j): multiplies by exp(i sign position base^(-j / hd)), in place.
+extern "C" __global__ void phase_rotate(float* buf, i64 ld, i64 re_off, i64 im_off, i64 rows, i64 seq_len, i64 heads, i64 hd, float base, float sign) {
+    GRID_STRIDE(idx, rows * heads * hd) {
+        i64 j = idx % hd, h = (idx / hd) % heads, r = idx / (hd * heads);
+        double a = (double)sign * (double)(r % seq_len) * pow((double)base, -(double)j / (double)hd);
+        float c = (float)cos(a), sn = (float)sin(a);
+        i64 col = h * hd + j;
+        float vr = buf[r * ld + re_off + col], vi = buf[r * ld + im_off + col];
+        buf[r * ld + re_off + col] = vr * c - vi * sn;
+        buf[r * ld + im_off + col] = vr * sn + vi * c;
+    }
 }

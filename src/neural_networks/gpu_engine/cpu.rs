@@ -7,6 +7,42 @@ use super::backend::{Backend, Gemm, Rope, IGNORE_TARGET};
 
 pub struct CpuBackend;
 
+/// Scale gate `2 sigmoid(a[r, s])` of the selective wavelet mixer (1 without gates).
+fn gate_value(gates: Option<(&Vec<f32>, usize)>, r: usize, s: usize) -> f32 {
+    gates.map_or(1.0, |(a, ld)| 2.0 * sigmoid(a[r * ld + s]))
+}
+
+/// `y_s[r, j] = sum_k c[s, k, j] v[r - k 2^s, j]` (within the sequence; t = r % seq_len) for all channels j.
+#[allow(clippy::too_many_arguments)]
+fn scale_sum(v: &[f32], ld: usize, re_off: usize, im_off: usize, w: usize, params: &[f32], taps_re: usize, taps_im: usize, taps: usize, r: usize, t: usize, s: usize) -> Vec<(f32, f32)> {
+    let mut y = vec![(0.0f32, 0.0f32); w];
+    for k in 0..taps {
+        let lag = k << s;
+        if lag > t {
+            break;
+        }
+        let src = (r - lag) * ld;
+        let c = (s * taps + k) * w;
+        for (j, acc) in y.iter_mut().enumerate() {
+            let (cr, ci) = (params[taps_re + c + j], params[taps_im + c + j]);
+            let (vr, vi) = (v[src + re_off + j], v[src + im_off + j]);
+            acc.0 += cr * vr - ci * vi;
+            acc.1 += cr * vi + ci * vr;
+        }
+    }
+    y
+}
+
+/// Complex scale `c_h` of head h (1 without a scale).
+fn head_scale(params: &[f32], scale: Option<usize>, heads: usize, h: usize) -> (f32, f32) {
+    scale.map_or((1.0, 0.0), |off| (params[off + h], params[off + heads + h]))
+}
+
+/// Frequency `base^(-j / hd)` of channel j of the value phase.
+pub fn phase_frequency(base: f32, j: usize, hd: usize) -> f64 {
+    (base as f64).powf(-(j as f64) / hd as f64)
+}
+
 fn sigmoid(t: f32) -> f32 {
     if t >= 0.0 {
         1.0 / (1.0 + (-t).exp())
@@ -341,26 +377,18 @@ impl Backend for CpuBackend {
         });
     }
 
-    fn wavelet_conv(&self, v: &Vec<f32>, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, w: usize, params: &Vec<f32>, taps_re: usize, taps_im: usize, scales: usize, taps: usize, z: &mut Vec<f32>) {
+    fn wavelet_conv(&self, v: &Vec<f32>, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, w: usize, params: &Vec<f32>, taps_re: usize, taps_im: usize, scales: usize, taps: usize, gates: Option<(&Vec<f32>, usize)>, z: &mut Vec<f32>) {
         let out: Vec<(usize, Vec<(f32, f32)>)> = (0..rows)
             .into_par_iter()
             .map(|r| {
                 let t = r % seq_len;
                 let mut row = vec![(0.0f32, 0.0f32); w];
                 for s in 0..scales {
-                    for k in 0..taps {
-                        let lag = k << s;
-                        if lag > t {
-                            break;
-                        }
-                        let src = (r - lag) * ld;
-                        let c = (s * taps + k) * w;
-                        for (j, acc) in row.iter_mut().enumerate() {
-                            let (cr, ci) = (params[taps_re + c + j], params[taps_im + c + j]);
-                            let (vr, vi) = (v[src + re_off + j], v[src + im_off + j]);
-                            acc.0 += cr * vr - ci * vi;
-                            acc.1 += cr * vi + ci * vr;
-                        }
+                    let g = gate_value(gates, r, s);
+                    let y = scale_sum(v, ld, re_off, im_off, w, params, taps_re, taps_im, taps, r, t, s);
+                    for (acc, (yr, yi)) in row.iter_mut().zip(y) {
+                        acc.0 += g * yr;
+                        acc.1 += g * yi;
                     }
                 }
                 (r, row)
@@ -374,7 +402,7 @@ impl Backend for CpuBackend {
         }
     }
 
-    fn wavelet_conv_backward_input(&self, dz: &Vec<f32>, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, w: usize, params: &Vec<f32>, taps_re: usize, taps_im: usize, scales: usize, taps: usize, dv: &mut Vec<f32>) {
+    fn wavelet_conv_backward_input(&self, dz: &Vec<f32>, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, w: usize, params: &Vec<f32>, taps_re: usize, taps_im: usize, scales: usize, taps: usize, gates: Option<(&Vec<f32>, usize)>, dv: &mut Vec<f32>) {
         let out: Vec<(usize, Vec<(f32, f32)>)> = (0..rows)
             .into_par_iter()
             .map(|r| {
@@ -386,12 +414,13 @@ impl Backend for CpuBackend {
                         if t + lag >= seq_len {
                             break;
                         }
+                        let g = gate_value(gates, r + lag, s);
                         let src = (r + lag) * ld;
                         let c = (s * taps + k) * w;
                         for (j, acc) in row.iter_mut().enumerate() {
-                            // dz * conj(c)
+                            // g dz * conj(c)
                             let (cr, ci) = (params[taps_re + c + j], params[taps_im + c + j]);
-                            let (gr, gi) = (dz[src + re_off + j], dz[src + im_off + j]);
+                            let (gr, gi) = (g * dz[src + re_off + j], g * dz[src + im_off + j]);
                             acc.0 += gr * cr + gi * ci;
                             acc.1 += gi * cr - gr * ci;
                         }
@@ -408,7 +437,7 @@ impl Backend for CpuBackend {
         }
     }
 
-    fn wavelet_conv_backward_taps(&self, dz: &Vec<f32>, v: &Vec<f32>, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, w: usize, scales: usize, taps: usize, grads: &mut Vec<f32>, taps_re: usize, taps_im: usize) {
+    fn wavelet_conv_backward_taps(&self, dz: &Vec<f32>, v: &Vec<f32>, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, w: usize, scales: usize, taps: usize, gates: Option<(&Vec<f32>, usize)>, grads: &mut Vec<f32>, taps_re: usize, taps_im: usize) {
         let sums: Vec<(f64, f64)> = (0..scales * taps * w)
             .into_par_iter()
             .map(|idx| {
@@ -419,8 +448,9 @@ impl Backend for CpuBackend {
                     if r % seq_len < lag {
                         continue;
                     }
-                    // dz * conj(v)
-                    let (gr, gi) = (dz[r * ld + re_off + j] as f64, dz[r * ld + im_off + j] as f64);
+                    // g dz * conj(v)
+                    let g = gate_value(gates, r, s) as f64;
+                    let (gr, gi) = (g * dz[r * ld + re_off + j] as f64, g * dz[r * ld + im_off + j] as f64);
                     let (vr, vi) = (v[(r - lag) * ld + re_off + j] as f64, v[(r - lag) * ld + im_off + j] as f64);
                     ar += gr * vr + gi * vi;
                     ai += gi * vr - gr * vi;
@@ -432,6 +462,86 @@ impl Backend for CpuBackend {
             grads[taps_re + idx] += ar as f32;
             grads[taps_im + idx] += ai as f32;
         }
+    }
+
+    fn wavelet_conv_backward_gates(&self, dz: &Vec<f32>, v: &Vec<f32>, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, w: usize, params: &Vec<f32>, taps_re: usize, taps_im: usize, scales: usize, taps: usize, gates: (&Vec<f32>, usize), d_gates: &mut Vec<f32>) {
+        let out: Vec<Vec<f32>> = (0..rows)
+            .into_par_iter()
+            .map(|r| {
+                let t = r % seq_len;
+                (0..scales)
+                    .map(|s| {
+                        let y = scale_sum(v, ld, re_off, im_off, w, params, taps_re, taps_im, taps, r, t, s);
+                        let dot: f64 = y.iter().enumerate().map(|(j, (yr, yi))| (dz[r * ld + re_off + j] * yr + dz[r * ld + im_off + j] * yi) as f64).sum();
+                        let g = gate_value(Some(gates), r, s);
+                        (dot * (g * (1.0 - 0.5 * g)) as f64) as f32
+                    })
+                    .collect()
+            })
+            .collect();
+        for (r, row) in out.into_iter().enumerate() {
+            d_gates[r * gates.1..r * gates.1 + scales].copy_from_slice(&row);
+        }
+    }
+
+    fn head_norm(&self, x: &Vec<f32>, rows: usize, heads: usize, hd: usize, eps: f32, params: &Vec<f32>, scale: Option<usize>, y: &mut Vec<f32>, stats: &mut Vec<f32>) {
+        y[..rows * heads * 2 * hd].par_chunks_mut(2 * hd).zip(stats[..rows * heads].par_iter_mut()).enumerate().for_each(|(b, (yb, st))| {
+            let xb = &x[b * 2 * hd..(b + 1) * 2 * hd];
+            let ms: f64 = xb.iter().map(|v| (*v as f64).powi(2)).sum::<f64>() / hd as f64;
+            let rstd = (1.0 / (ms + eps as f64).sqrt()) as f32;
+            let (cr, ci) = head_scale(params, scale, heads, b % heads);
+            for j in 0..hd {
+                let (nr, ni) = (xb[j] * rstd, xb[hd + j] * rstd);
+                yb[j] = cr * nr - ci * ni;
+                yb[hd + j] = cr * ni + ci * nr;
+            }
+            *st = rstd;
+        });
+    }
+
+    fn head_norm_backward(&self, x: &Vec<f32>, stats: &Vec<f32>, dy: &Vec<f32>, rows: usize, heads: usize, hd: usize, params: &Vec<f32>, scale: Option<usize>, dx: &mut Vec<f32>, grads: &mut Vec<f32>) {
+        // n = x rstd, y = c n: dn = conj(c) dy, dx = (dn - n sum(dn . n) / hd) rstd, dc = sum dy conj(n).
+        let dc: Vec<(f64, f64)> = dx[..rows * heads * 2 * hd]
+            .par_chunks_mut(2 * hd)
+            .enumerate()
+            .map(|(b, d)| {
+                let (xb, g, rstd) = (&x[b * 2 * hd..(b + 1) * 2 * hd], &dy[b * 2 * hd..(b + 1) * 2 * hd], stats[b]);
+                let (cr, ci) = head_scale(params, scale, heads, b % heads);
+                let dn: Vec<(f32, f32)> = (0..hd).map(|j| (g[j] * cr + g[hd + j] * ci, g[hd + j] * cr - g[j] * ci)).collect();
+                let s: f32 = (0..hd).map(|j| dn[j].0 * xb[j] * rstd + dn[j].1 * xb[hd + j] * rstd).sum::<f32>() / hd as f32;
+                let (mut ar, mut ai) = (0.0f64, 0.0f64);
+                for j in 0..hd {
+                    let (nr, ni) = (xb[j] * rstd, xb[hd + j] * rstd);
+                    d[j] = (dn[j].0 - nr * s) * rstd;
+                    d[hd + j] = (dn[j].1 - ni * s) * rstd;
+                    ar += (g[j] * nr + g[hd + j] * ni) as f64;
+                    ai += (g[hd + j] * nr - g[j] * ni) as f64;
+                }
+                (ar, ai)
+            })
+            .collect();
+        if let Some(off) = scale {
+            for (b, (ar, ai)) in dc.into_iter().enumerate() {
+                grads[off + b % heads] += ar as f32;
+                grads[off + heads + b % heads] += ai as f32;
+            }
+        }
+    }
+
+    fn phase_rotate(&self, buf: &mut Vec<f32>, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, base: f32, sign: f32) {
+        buf.par_chunks_mut(ld).take(rows).enumerate().for_each(|(r, row)| {
+            let position = (r % seq_len) as f64;
+            for j in 0..hd {
+                let a = sign as f64 * position * phase_frequency(base, j, hd);
+                let (cos, sin) = (a.cos() as f32, a.sin() as f32);
+                for h in 0..heads {
+                    let c = h * hd + j;
+                    let (vr, vi) = (row[re_off + c], row[im_off + c]);
+                    row[re_off + c] = vr * cos - vi * sin;
+                    row[im_off + c] = vr * sin + vi * cos;
+                }
+            }
+        });
     }
 
     fn rms_norm(&self, x: &Vec<f32>, rows: usize, w: usize, eps: f32, params: &Vec<f32>, gamma_off: usize, y: &mut Vec<f32>, stats: &mut Vec<f32>) {
