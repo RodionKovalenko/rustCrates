@@ -196,6 +196,8 @@ impl EngineConfig {
             "herm-wo-all-wav-hybrid-vphase" => Some(Self { value_phase: true, ..Self::preset("herm-wo-all-wav-hybrid").unwrap() }),
             "herm-wo-all-wav-hybrid-selective" => Some(Self { selective_mixer: true, ..Self::preset("herm-wo-all-wav-hybrid").unwrap() }),
             "herm-wo-all-wav-hybrid2" => Some(Self { wavelet_mixer: WaveletMixer::Hybrid2, ..Self::preset("herm-wo-all").unwrap() }),
+            // Round 4: the winners of round 3 together (QK norm, selective mixer, two mixers per attention).
+            "herm-wo-all-wav-hybrid2-qk-sel" => Some(Self { qk_norm: true, selective_mixer: true, ..Self::preset("herm-wo-all-wav-hybrid2").unwrap() }),
             // Real transformer with about the parameters of the complex model (21 M in the layers, 63 M in total).
             "real" => Some(Self { width: 384, heads: 6, ffn_hidden: 1024, complex_values: false, real: true, ..Self::default() }),
             _ => None,

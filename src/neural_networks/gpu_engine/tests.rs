@@ -353,7 +353,7 @@ fn old_checkpoint_configs_load_as_the_rm_architecture() {
     let german = EngineConfig { tokenizer: "src/neural_networks/tokenizers/german_bpe_32k.json".into(), vocab_size: 32000, ..EngineConfig::default() };
     assert_eq!(serde_json::from_str::<EngineConfig>(&serde_json::to_string(&german).unwrap()).unwrap(), german);
     assert!(Layout::new(&config).final_norm.is_none());
-    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "real"] {
+    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "herm-wo-all-wav-hybrid2-qk-sel", "real"] {
         assert_eq!(EngineConfig::preset(name).unwrap().seq_len, 512);
     }
     // The real control model has about the parameters of the complex one.
@@ -956,7 +956,7 @@ fn german_tokenizer_loads_in_rust_and_round_trips() {
 #[test]
 #[ignore]
 fn print_preset_parameter_counts() {
-    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "real"] {
+    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "herm-wo-all-wav-hybrid2-qk-sel", "real"] {
         let (total, layers) = Layout::new(&EngineConfig::preset(name).unwrap()).parameter_counts();
         println!("PRESET {name}: {:.1} M total, {:.1} M in the layers", total as f64 / 1e6, layers as f64 / 1e6);
     }

@@ -144,6 +144,8 @@ Spalten: Fenster | RoPE | Scores | V | Wo | Residual | Norm | Ausgabe | Mischer 
   herm-wo-all-wav-hybrid-vphase    + Wertphase e^{−i(t−s)f} (keine zusätzlichen Parameter)       | 50,4 / 24,6 M
   herm-wo-all-wav-hybrid-selective + selektiver Mischer (Skalen-Gates pro Token)                  | 50,4 / 24,7 M
   herm-wo-all-wav-hybrid2          Mischer : Attention = 2 : 1 (Attention in 4 von 12 Schichten)  | 50,2 / 24,4 M
+  Runde 4:
+  herm-wo-all-wav-hybrid2-qk-sel   hybrid2 + QK-Norm + selektiver Mischer                         | 50,3 / 24,5 M
   real               reelles Kontrollmodell (Abschnitt 6)                                         | 59,9 / 21,2 M
 
   CTL = ComplexToLinear, herm. = hermitesch Re(q·conj k), RM = β-skaliert mit Leaky-ReLU.
