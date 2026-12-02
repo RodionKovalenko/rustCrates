@@ -49,11 +49,13 @@ conj(z)       = komplex konjugiert
     ▼  Ausgabeschicht   (Abschnitt 4)
     ▼  Softmax über V, Cross-Entropy gegen das nächste Token (Mittel über alle Positionen)
 
-Komplexe Norm (pro Token, über die w Kanäle; γ, β komplex pro Kanal):
+Komplexe Norm (pro Token, über die w Kanäle; γ, β komplex pro Kanal; mean_j = (1/w) Σ_j):
 
-    μ  = mean(x)                     (entfällt mit rms_norm: μ = 0)
-    σ² = mean(|x − μ|²)              (reell, Betragsquadrat)
-    y  = (x − μ) / sqrt(σ² + ε) · γ + β
+    μ  = mean_j(x_j)                 (entfällt mit rms_norm: μ = 0)
+    σ² = mean_j(|x_j − μ|²)          (reell; |z|² = (Re z)² + (Im z)²)
+    y  = (x − μ) / sqrt(σ² + ε) · γ + β       ε = 1e-8
+
+  Genauer zur RMS-Norm und ihrer Begründung: Abschnitt 9.
 
 
 3. EINE SCHICHT
@@ -240,7 +242,7 @@ Runde 3 (01.12.2026):
   - Alle vier GPU-Selbsttests vor dem Training bestanden (Loss identisch, Gradienten bis ~1e-6 gleich).
   Nächster Schritt: Kontrolllauf mit LR 6e-4 (Basis und real), dann Kombination qknorm + selective + hybrid2.
 
-Fazit (28.11.2026):
+Fazit (28.11.2026; seit Runde 3 überholt, siehe oben und Abschnitt 9):
   Bestes komplexes Modell: herm-wo-all-wav-hybrid = hermitesche Scores, komplexes V, Wo, normale Residuals,
   komplexe RMS-Norm, kleine Startwerte für Wo/W2/Wo_mix, Ausgabe Re⟨x, e_v⟩, Wavelet-Mischer statt Attention
   in den Schichten 1, 3, 5, ... — 50,4 M Parameter, 3,025 nach 73,7 M Tokens (rm: 3,42).
@@ -252,3 +254,169 @@ Fazit (28.11.2026):
 -------------------------------------
   pretrain-engine, Architektur rm, 3 Läufe à ~11 h, 1,19 Mrd. Tokens: bester Validierungsloss 2,664.
   GermanQuAD darauf: generierte Antwort EM 0,8 % / F1 8,0 %; Antwort als Textstelle (span) EM 6,8 % / F1 19,0 %.
+
+
+9. DAS BESTE MODELL IM DETAIL (Stand 02.12.2026)
+-----------------------------------------------
+Preset herm-wo-all-wav-hybrid-qknorm, trainiert mit LR 6e-4: Validierungsloss 2,870 (reelles Modell 2,920).
+Kandidat für Runde 4: herm-wo-all-wav-hybrid2-qk-sel (zusätzlich selektiver Mischer, Mischer : Attention = 2 : 1).
+Alle Gewichte sind komplex; reell ist nur der Ausgabe-Bias b_v.
+
+9a. Größen
+
+  Vokabular V   50.282 (GPT-NeoX; deutscher Tokenizer: 32.000)
+  Breite w      256 komplexe Werte pro Token (= 512 reelle Zahlen)
+  Schichten     12: Attention in 0, 2, 4, 6, 8, 10; Wavelet-Mischer in 1, 3, 5, 7, 9, 11
+  Heads         4, je d = 64 komplexe Werte
+  FFN-Breite    1024 (komplex)
+  Kontext       512 Tokens
+  Parameter     50,4 M (24,6 M in den Schichten)
+
+9b. Gesamtablauf
+
+  Token-IDs t_1 … t_512
+    ▼ Embedding:       x = Er[t] + i·Ei[t]
+                       (komplex, Tabelle V × 256)
+    ▼ Eingangs-Norm:   x = RMSNorm(x)
+    ▼ 12 Schichten, abwechselnd:
+        Attention (0, 2, …, 10)
+        Mischer   (1, 3, …, 11)
+    ▼ End-Norm:        x = RMSNorm(x)
+    ▼ Ausgabe:         logit_v = Re⟨x, e_v⟩ + b_v
+                         = x_re·Er_v + x_im·Ei_v + b_v
+    ▼ Softmax über V, Cross-Entropy gegen das nächste Token
+
+9c. Attention-Schicht (Schichten 0, 2, …, 10)
+
+  h = RMSNorm(x)
+
+  # komplex, 256 → 768
+  [Q | K | V] = h · Wqkv
+
+  # RoPE: Paare (2i, 2i+1) im Real- und im
+  # Imaginärteil um θ = pos / 10000^(2i/64) drehen
+  Q, K ← RoPE(Q), RoPE(K)
+
+  # ── QK-Norm, pro Head und Position ──
+  # rms über die 64 Werte des Heads:
+  #   rms(q) = sqrt( (1/64) Σ_j |q_j|² + ε )
+  # c_h: komplexe Zahl pro Head, Startwert 1
+  q ← c_h · q / rms(q)
+  k ←       k / rms(k)
+
+  # hermitesch, kausal (s ≤ t)
+  score(t,s) = Re( Σ_j q_t,j · conj(k_s,j) ) / sqrt(128)
+  P = softmax(score)
+
+  # komplexe Werte
+  att = P · V
+
+  # komplex, 256 → 256 (Startwerte × 1/sqrt(24))
+  a_out = att · Wo
+
+  mid = x + a_out
+
+9d. Mischer-Schicht (Schichten 1, 3, …, 11)
+
+  h = RMSNorm(x)
+
+  # komplex, 256 → 512
+  [v | g] = h · Wvg
+
+  # kausale Wavelet-Faltung:
+  #   7 Skalen (Abstand 1, 2, 4, … 64), 8 Taps
+  #   c komplex pro Kanal, Startwert Morlet
+  #   Reichweite 449 Tokens
+  z_t = Σ_s Σ_k c[s,k] ⊙ v[t − k·2^s]
+
+  # splitSiLU(g) = SiLU(Re g) + i·SiLU(Im g)
+  u = z ⊙ splitSiLU(g)
+
+  # komplex, 256 → 256 (kleine Startwerte)
+  m_out = u · Wo_mix
+
+  mid = x + m_out
+
+9e. Feed-Forward (in jeder Schicht, nach Attention bzw. Mischer)
+
+  h2 = RMSNorm(mid)
+
+  # komplex, 256 → 2·1024
+  [a | b] = h2 · W1 + b1
+
+  gate = a ⊙ splitSiLU(b)
+
+  # komplex, 1024 → 256 (Startwerte × 1/sqrt(24))
+  f = gate · W2 + b2
+
+  x_next = mid + f
+
+9f. RMS-Norm: Formel und Begründung
+
+  Formel (Code: cpu.rs / kernels.cu, layer_norm mit center = false), pro Token x mit w = 256 Kanälen:
+
+    S    = Σ_{j=0..255} ( (Re x_j)² + (Im x_j)² )
+    rstd = 1 / sqrt( S / 256 + ε )                ε = 1e-8
+    ĥ_j  = x_j · rstd                            (Real- und Imaginärteil mit derselben reellen Zahl)
+    y_j  = ĥ_j · γ_j + β_j                       (komplex):
+      Re y_j = Re ĥ_j · Re γ_j − Im ĥ_j · Im γ_j + Re β_j
+      Im y_j = Re ĥ_j · Im γ_j + Im ĥ_j · Re γ_j + Im β_j
+
+  Das ist RMSNorm aus Zhang & Sennrich (2019), Gl. (4): ā_i = a_i / RMS(a) · g_i mit
+  RMS(a) = sqrt( (1/n) Σ_i a_i² ). Hier: n = w = 256 komplexe Werte (das 1/n ist das "/ 256"), a_i² wird zu
+  |x_j|², dazu ε unter der Wurzel und ein komplexes β (Startwert 0) wie in der Layer-Norm. Geteilt wird durch
+  die Zahl der komplexen Werte: danach hat jeder komplexe Kanal im Mittel den Betrag 1.
+
+  Unterschied zur Layer-Norm: beide teilen; die RMS-Norm zieht nur den Mittelwert nicht ab.
+
+    Layer-Norm:  y = (x − μ) / sqrt(mean |x − μ|² + ε) · γ + β      (μ = mean_j x_j, σ = Standardabweichung)
+    RMS-Norm:    y =  x      / sqrt(mean |x|²     + ε) · γ + β
+
+    RMS² = σ² + |μ|²: mit μ = 0 sind beide gleich.
+
+  Warum RMS-Norm:
+    - Phasen bleiben erhalten. μ ist komplex; x_j − μ verschiebt jeden Kanal in der komplexen Ebene und ändert
+      seine Phase (Beispiel: 1 + 0i − 0,5i = 1 − 0,5i). Die RMS-Norm teilt nur durch eine reelle Zahl: Beträge
+      ändern sich, die Phasen nicht (sie tragen über RoPE die Position und bestimmen Re(q·conj k)). Erst γ
+      darf Phasen gezielt pro Kanal drehen.
+    - Teil der besten Kombination: herm-wo-all (init + RMS + tied) −0,11 gegenüber herm-wo, mehr als die
+      Einzeländerungen (init −0,044, tied −0,005, RMS allein ±0: herm-wo-rms 3,1555 gegenüber 3,1552).
+      Offen: init + tied ohne RMS wurde nicht gemessen; der Anteil der RMS-Norm daran ist also unbekannt.
+    - Etwas billiger (keine Mittelwert-Summe, ein Korrekturterm weniger in der Rückwärtsrichtung); auch in
+      LLaMA und Mistral verwendet.
+
+9g. QK-Norm: was sie macht und warum
+
+  - Ohne Norm wächst Re(q·conj k) mit der Länge von q und k; im Training können die Längen wachsen, die Softmax
+    wird sehr spitz (fast eine harte Auswahl) und das Training instabil -> kleine Lernrate nötig.
+  - Mit Norm haben q und k pro Head immer dieselbe Länge: der Score ist begrenzt (|c_h| · 64 / sqrt(128),
+    bei c_h = 1 höchstens ±5,7). Wie scharf ein Head hinschaut, bestimmt nur das gelernte c_h -> die doppelte
+    Lernrate 6e-4 ist stabil (Gradientennorm am Ende 0,64).
+  - c_h ist komplex: Re(c·S) = Re(c)·Re(S) − Im(c)·Im(S) mit S = Σ q·conj(k).
+      |c_h|    = Temperatur (Schärfe der Attention)
+      arg(c_h) = welcher Teil von S zählt: der Head kann auch Im(S) nutzen, das der hermitesche Score sonst
+                 verwirft (nur im komplexen Modell möglich).
+  - Norm nach RoPE: RoPE dreht nur (Länge unverändert), c_h ist ein Skalar und vertauscht mit der Drehung:
+    die relative Positionskodierung bleibt exakt erhalten.
+  - Kosten: 4 komplexe c_h = 8 reelle Zahlen pro Attention-Schicht (48 insgesamt), Rechenzeit vernachlässigbar.
+  - Rückwärtsrichtung (n = q / rms(q), y = c·n): dn = conj(c)·dy,
+    dq = (dn − n · Σ_j Re(dn_j conj n_j) / 64) / rms(q),  dc = Σ dy · conj(n).
+
+9h. Ausgabeschicht: volle Softmax über V
+
+  - Für jede Position werden alle V Logits gerechnet (keine Sampled- oder hierarchische Softmax):
+      logits = X_re · Er^T + X_im · Ei^T + b      (rows × 256)·(256 × V), zweimal
+    = eine reelle GEMM [X_re | X_im] · [Er | Ei]^T. Softmax und Cross-Entropy in einem Kernel; der Gradient der
+    Logits ist softmax − onehot. Rückwärts: dE += dlogits^T · X, dX = dlogits · E.
+  - In Blöcken von 1024 Positionen (HEAD_CHUNK): 16 × 512 = 8192 Positionen hätten 1,6 GB Logits, ein Block
+    braucht 1024 × 50.282 Werte = 206 MB.
+  - Aufwand pro Token (vorwärts + rückwärts): Schichten ~295 MFLOP, Attention-Scores ~20 MFLOP,
+    Ausgabe 2·512·V·3 ≈ 154 MFLOP: etwa ein Drittel der Rechenzeit. Der deutsche Tokenizer (V = 32.000)
+    senkt das um 36 %.
+
+9i. Training
+
+  AdamW (β1 0,9, β2 0,95, Weight Decay 0,01), LR 6e-4 (warm-up 500 Schritte, dann Cosinus-Abfall auf 10 %,
+  also 6e-5), Gradient-Clipping auf globale Norm 1, Batch 16 × 512 Tokens, 9000 Schritte (73,7 M Tokens), GEMMs in f16 mit Loss-Scaling, Tesla T4.
+  Vor jedem Kaggle-Lauf prüft engine-gpu-check ein kleines Modell derselben Architektur: Loss und alle
+  Gradienten der GPU gegen die CPU-Referenz.
