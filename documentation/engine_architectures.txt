@@ -233,6 +233,7 @@ Runde 4 (05.12.2026), alle mit LR 6e-4, Trainingszeit bis 2,2 h:
   Architektur                 Schritt 1500   3000   4500   6000   7500   9000   Tokens/s
   herm-wo-all-wav-hybrid (Kontrolle)  3,82   3,33   3,12   2,98   2,89   2,85    11.450
   herm-wo-all-wav-hybrid2-qk-sel      3,77   3,39   3,15   2,99   2,89   2,85    10.100
+  real (Kontrolle, 59,9 M)            3,67   3,34   3,13   2,98   2,90   2,85    14.100
 
   - Kontrolle: herm-wo-all-wav-hybrid nur mit LR 6e-4 (ohne QK-Norm): 2,845. Das ist BESSER als mit QK-Norm
     (2,870). Der Gewinn aus Runde 3 kam also vollständig von der höheren Lernrate; die QK-Norm selbst bringt
@@ -240,6 +241,10 @@ Runde 4 (05.12.2026), alle mit LR 6e-4, Trainingszeit bis 2,2 h:
   - Kombination hybrid2 + QK-Norm + selektiver Mischer: 2,850, gleichauf mit der Kontrolle (+0,005), aber
     langsamer (10.100 Tokens/s). Da die QK-Norm allein etwa +0,025 kostet, gleichen selektiver Mischer und
     hybrid2 das ungefähr aus; hybrid2 + selektiv ohne QK-Norm (mit LR 6e-4) ist nicht gemessen.
+  - Reelles Modell mit LR 6e-4: 2,853. Bei gleicher Lernrate und gleicher Schrittzahl liegt das komplexe
+    herm-wo-all-wav-hybrid (2,845) knapp vorn (−0,008) mit 16 % weniger Parametern (50,4 statt 59,9 M); das
+    reelle Modell ist aber 23 % schneller (14.100 statt 11.450 Tokens/s) und läge bei gleicher Rechenzeit vorn.
+  Fazit Runde 4: bestes komplexes Modell herm-wo-all-wav-hybrid mit LR 6e-4 (2,845), ohne QK-Norm.
 
 Runde 3 (01.12.2026):
   - [Durch Runde 4 widerlegt: der Gewinn kam von der Lernrate, nicht von der QK-Norm.]
@@ -269,10 +274,11 @@ Fazit (28.11.2026; seit Runde 3 überholt, siehe oben und Abschnitt 9):
   GermanQuAD darauf: generierte Antwort EM 0,8 % / F1 8,0 %; Antwort als Textstelle (span) EM 6,8 % / F1 19,0 %.
 
 
-9. DAS BESTE MODELL IM DETAIL (Stand 02.12.2026)
+9. DAS BESTE MODELL IM DETAIL (Stand 05.12.2026)
 -----------------------------------------------
-Preset herm-wo-all-wav-hybrid-qknorm, trainiert mit LR 6e-4: Validierungsloss 2,870 (reelles Modell 2,920).
-Kandidat für Runde 4: herm-wo-all-wav-hybrid2-qk-sel (zusätzlich selektiver Mischer, Mischer : Attention = 2 : 1).
+Nach Runde 4: herm-wo-all-wav-hybrid mit LR 6e-4, Validierungsloss 2,845 (reelles Modell mit LR 6e-4: 2,853).
+Die QK-Norm (9c, 9g) brachte im Kontrolllauf nichts (mit QK-Norm 2,870); sie bleibt als Option
+(EngineConfig::qk_norm) beschrieben, ist im besten Modell aber AUS. Sonst gilt die Beschreibung unten unverändert.
 Alle Gewichte sind komplex; reell ist nur der Ausgabe-Bias b_v.
 
 9a. Größen
