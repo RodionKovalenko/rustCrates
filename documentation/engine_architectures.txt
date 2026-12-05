@@ -229,7 +229,16 @@ Erkenntnisse:
     trotz +5,7 M Parametern, und 28 % langsamer. Attention und Mischer abwechselnd ist die bessere Aufteilung.
   - Abstand zum reellen Modell noch 0,11 (herm-wo-all-wav-hybrid 3,025 gegenüber real 2,920).
 
+Runde 4 (05.12.2026), alle mit LR 6e-4, Trainingszeit bis 2,2 h:
+  Architektur                 Schritt 1500   3000   4500   6000   7500   9000   Tokens/s
+  herm-wo-all-wav-hybrid (Kontrolle)  3,82   3,33   3,12   2,98   2,89   2,85    11.450
+
+  - Kontrolle: herm-wo-all-wav-hybrid nur mit LR 6e-4 (ohne QK-Norm): 2,845. Das ist BESSER als mit QK-Norm
+    (2,870). Der Gewinn aus Runde 3 kam also vollständig von der höheren Lernrate; die QK-Norm selbst bringt
+    nichts (+0,025). Auch die niedrige Gradientennorm (0,62) kommt von der Lernrate.
+
 Runde 3 (01.12.2026):
+  - [Durch Runde 4 widerlegt: der Gewinn kam von der Lernrate, nicht von der QK-Norm.]
   - QK-Norm (komplexe Skala c_h pro Head) zusammen mit doppelter Lernrate 6e-4: 2,870, −0,155 gegenüber
     herm-wo-all-wav-hybrid und erstmals BESSER als das reelle Modell (2,920). Gradientennorm am Ende 0,64.
     Achtung: QK-Norm und Lernrate sind hier gemeinsam geändert; welcher Anteil von der Lernrate kommt, zeigt
