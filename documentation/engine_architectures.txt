@@ -34,6 +34,10 @@ Komplexe Matrixmultiplikation X·W (W = Wr + i·Wi, k x n) = EINE reelle Multipl
 splitSiLU(z)  = SiLU(Re z) + i·SiLU(Im z)
 ⊙             = elementweises komplexes Produkt
 conj(z)       = komplex konjugiert
+Re(z), Im(z)  = Real- und Imaginärteil
+Wo            = W_o, Ausgabe-Projektion der Attention (o = output); "herm-wo" = hermitesche Scores + Wo
+
+Ausführliche Erklärungen dieser Grundlagen (Blockmatrix, Speicherung, GEMM, hermitescher Score, Code): Abschnitt 10.
 
 
 2. GEMEINSAMER RAHMEN (alle komplexen Modelle)
@@ -439,3 +443,116 @@ Alle Gewichte sind komplex; reell ist nur der Ausgabe-Bias b_v.
   also 6e-5), Gradient-Clipping auf globale Norm 1, Batch 16 × 512 Tokens, 9000 Schritte (73,7 M Tokens), GEMMs in f16 mit Loss-Scaling, Tesla T4.
   Vor jedem Kaggle-Lauf prüft engine-gpu-check ein kleines Modell derselben Architektur: Loss und alle
   Gradienten der GPU gegen die CPU-Referenz.
+
+
+10. GRUNDLAGEN UND CODE
+-----------------------
+
+10a. Komplexe Zahlen
+
+  z = a + b·i:  Re(z) = a (Realteil), Im(z) = b (Imaginärteil), conj(z) = a − b·i, |z|² = a² + b².
+  Polarform: z = |z| · e^{i·φ} mit Betrag |z| und Phase φ.
+  Beispiel: z = 3 + 4i: Re 3, Im 4, conj 3 − 4i, |z| = 5.
+
+10b. Komplexe Matrixmultiplikation mit der Blockmatrix
+
+  (Xr + i·Xi)(Wr + i·Wi) = (Xr·Wr − Xi·Wi) + i·(Xr·Wi + Xi·Wr)          (i² = −1)
+
+  Das sind 4 reelle Matrixprodukte (Xr·Wr, Xi·Wi, Xr·Wi, Xi·Wr). Sie werden als EINE reelle Multiplikation
+  mit der doppelt so großen Blockmatrix gerechnet:
+
+                ┌  Wr   Wi ┐
+    [Xr | Xi] · │          │ = [ Xr·Wr − Xi·Wi | Xr·Wi + Xi·Wr ] = [ Re(XW) | Im(XW) ]
+                └ −Wi   Wr ┘
+
+  Beispiel (1 x 1): x = 1 + 2i, w = 3 + 4i:
+    komplex:     (1 + 2i)(3 + 4i) = 3 + 4i + 6i + 8i² = −5 + 10i
+    Blockmatrix: [1 | 2] · [[3, 4], [−4, 3]] = [1·3 + 2·(−4) | 1·4 + 2·3] = [−5 | 10]
+
+  - Mathematisch exakt das komplexe Produkt (nur Rundung in der letzten Stelle kann abweichen). Gleiche
+    Rechenmenge wie 4 Einzelprodukte, aber eine große GEMM nutzt die GPU (cuBLAS, Tensor-Kerne in f16) besser.
+  - Größen: X rows x 2k, Blockmatrix 2k x 2n, Ergebnis rows x 2n (wieder [Re | Im]); z. B. Wqkv:
+    (rows x 512) · (512 x 1536).
+  - Die Blockmatrix ist keine freie reelle Matrix: Wr kommt zweimal vor, Wi einmal mit + und einmal mit −.
+    Eine freie 2k x 2n-Matrix hätte 4kn Zahlen, die komplexe nur 2kn. Eine komplexe Schicht ist also eine
+    eingeschränkte reelle Schicht: dreht man die Eingabe in der komplexen Ebene (z. B. · i), dreht sich die
+    Ausgabe mit; Phasen werden respektiert.
+  - Rückwärts: dX' = dY' · W'^T; G = X'^T · dY' (2k x 2n, Blöcke G11 G12 / G21 G22); weil Wr und Wi je zweimal
+    in der Blockmatrix stehen: dWr = G11 + G22, dWi = G12 − G21 (entspricht dW = conj(X)^T · dY).
+  - Gauß-Trick mit 3 statt 4 Produkten (t1 = Xr·Wr, t2 = Xi·Wi, t3 = (Xr + Xi)(Wr + Wi); Re = t1 − t2,
+    Im = t3 − t1 − t2) spart 25 %, braucht aber 3 GEMMs und ist in f16 ungenauer: nicht verwendet.
+  - Kein komplexes cuBLAS-GEMM (cgemm): die reelle f16-GEMM ist die schnellste und am besten unterstützte;
+    cgemm erwartet re, im abwechselnd, unsere Daten sind zeilenweise [alle Re | alle Im].
+
+10c. Speicherung
+
+  - Gewichte: alle Parameter in einem flachen Puffer `params`; ein komplexes Gewicht W (k x n) belegt zwei
+    Abschnitte Wr und Wi (z. B. layer0.attention.wqkv.re / .im). Diese werden gelernt (AdamW) und gespeichert.
+  - Blockmatrix: abgeleitete Kopie (2k x 2n), nach jedem Optimierungsschritt neu gebaut (refresh_blocks);
+    nicht gelernt, nicht im Checkpoint.
+  - Aktivierungen: ein Puffer, jede Zeile (Token) [Re x_0 … Re x_w−1 | Im x_0 … Im x_w−1] (planar pro Zeile),
+    genau die Form [Xr | Xi], die die Blockmatrix-GEMM braucht und wieder liefert.
+  - Kein komplexer Zahlentyp (re, im nebeneinander): schnelle reelle f16-GEMMs, einfache Kernel (Spalte j = Re,
+    Spalte w + j = Im), Optimierer und Gradientennorm über einen flachen Puffer reeller Zahlen.
+
+10d. GEMM
+
+  GEMM = GEneral Matrix Multiply (aus BLAS): C = α · A · B + β · C mit A m x k, B k x n, C m x n; meist α = 1,
+  β = 0 (C = A·B) oder β = 1 (dazuaddieren). Beispiel: [[1,2,3],[4,5,6]] · [[1,0],[2,1],[0,1]] = [[5,5],[14,11]].
+  Fast die ganze Rechenzeit des Modells (~95 %) sind GEMMs: alle linearen Schichten (Blockmatrizen), die
+  Attention-Scores Q·K^T und P·V, die Ausgabeschicht über V. Auf der GPU rechnet sie cuBLAS (in f16 auf den
+  Tensor-Kernen), auf der CPU matrixmultiply::sgemm. Eine Matrixmultiplikation ist dasselbe wie viele
+  Vektor-Skalarprodukte auf einmal (Zeile von A mal Spalte von B).
+
+10e. Hermitescher Score und Multi-Head-Attention
+
+  - Hermitesches Skalarprodukt (nach Charles Hermite): ⟨q, k⟩ = Σ_j q_j · conj(k_j), eine komplexe Zahl.
+    Die Softmax braucht reelle Zahlen, daher der Realteil:  score = Re(Σ_j q_j · conj(k_j)) / sqrt(2d).
+  - Reell ausgeschrieben: Re(q_j · conj k_j) = Re q_j · Re k_j + Im q_j · Im k_j, also das normale
+    Skalarprodukt der reellen Vektoren [Re q | Im q] und [Re k | Im k] (Länge 2d = 128, daher sqrt(128)).
+    Beispiel: q = 1 + 2i, k = 3 + 1i: q · conj(k) = (1 + 2i)(3 − i) = 5 + 5i, Re = 5 = 1·3 + 2·1.
+  - Bedeutung: pro Kanal Re(q_j conj k_j) = |q_j| · |k_j| · cos(φ_q − φ_k). Gleiche Phase: großer positiver
+    Beitrag (passt), 90° verschieden: 0, entgegengesetzt: negativ. Passt zu RoPE, das die Position als
+    Drehung (Phase) kodiert.
+  - Vorher (rm): q und k wurden zuerst mit ComplexToLinear-Matrizen in reelle Vektoren umgewandelt; der
+    hermitesche Score braucht diese Matrizen nicht (Runde 2: −0,09).
+  - Score-Matrix: pro Head h eine reelle T x T-Matrix (512 x 512): Zeile t = Query-Token, Spalte s = Key-Token,
+    Eintrag S_h(t, s) = Re(q_t · conj k_s) / sqrt(128). Kausal: s > t (Zukunft) auf −∞, nach der Softmax 0.
+    Beispiel T = 3:
+               s=0    s=1    s=2
+        t=0 [  2.1    −∞     −∞  ]
+        t=1 [  0.4    1.7    −∞  ]
+        t=2 [ −0.3    0.9    2.5 ]
+    Jeder Eintrag ist ein Vektor-Skalarprodukt; alle zusammen werden als eine GEMM gerechnet:
+        S_h = [Re Q_h | Im Q_h] · [Re K_h | Im K_h]^T / sqrt(128)      (512 x 128) · (128 x 512)
+    Pro Attention-Schicht 4 Heads x 16 Sequenzen = 64 solcher Matrizen (eine gebatchte GEMM, Puffer probs).
+  - P_h = softmax(S_h) zeilenweise; att_h = P_h · V_h (reelle Gewichte mal komplexe Werte: zwei GEMMs für
+    Re V und Im V); Heads nebeneinander [att_1 | … | att_4] (512 x 256 komplex); a_out = att · Wo.
+  - Keine sparse Attention: volles kausales Fenster über alle 512 Tokens (window = seq_len). Das lokale
+    Fenster 256 hatte nur das alte rm-Modell. Attention steht im besten Modell nur in jeder zweiten Schicht;
+    in den anderen arbeitet der Wavelet-Mischer.
+
+10f. Wie eine Architektur im Code entsteht (src/neural_networks/gpu_engine/)
+
+  Es gibt keine eigene Datei pro Modell: ein allgemeines Modell mit Schaltern (EngineConfig); ein Preset ist
+  eine Kombination von Schaltern.
+
+  1. Name -> Schalter: main.rs liest ENGINE_ARCH (z. B. herm-wo-all-wav-hybrid); EngineConfig::preset in
+     model.rs liefert die Schalter:
+       herm-wo-all            = hermitian_scores, attention_output (Wo), scaled_init, rms_norm, tied_head
+       herm-wo-all-wav-hybrid = herm-wo-all + wavelet_mixer = Hybrid
+     (aus default(): komplexe Werte V, normale Residuals, RoPE-Basis 10000, volles Fenster 512).
+  2. Schalter -> Gewichte: Layout::new (model.rs) legt pro Schicht fest, welche Gewichte entstehen
+     (layer_has_attention / layer_has_mixer: wqkv und wo in Attention-Schichten, wvg, taps, mixer.wo in
+     Mischer-Schichten, w_1, w_2 und Normen überall).
+  3. Gewichte anlegen: Model::new / initial_parameters (Startwerte), refresh_blocks (Blockmatrizen).
+  4. Forward: forward (Embedding, Norm, Schleife über die Schichten, End-Norm) und layer_forward (eine
+     Schicht; jeder Architekturteil ist ein `if` auf einen Schalter, z. B. `if c.hermitian_scores`,
+     `if let Some(wo) = &blk.wo`). Rückwärts: backward, linear_backward; Ausgabe: head / tied_head.
+  5. Operationen: backend.rs (Schnittstelle), cpu.rs (Referenz), cuda.rs + kernels.cu (GPU);
+     build_block / fold_block_grad (Blockmatrix), gemm (cuBLAS gemm_ex, CPU matrixmultiply::sgemm).
+
+  Die Lernrate (6e-4 im besten Lauf) gehört nicht zur Architektur, sondern zum Training (engine-pretrain-
+  Argument bzw. LEARNING_RATE im Notebook). Trainingsbefehl:
+    ENGINE_ARCH=herm-wo-all-wav-hybrid wav-transformer engine-pretrain <shards> 9000 16 0.0006 new - f16
+  Die trainierten Gewichte liegen nicht im Repository, sondern in der Kaggle-Ausgabe (model/engine_lm.*).
