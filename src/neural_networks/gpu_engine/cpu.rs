@@ -33,6 +33,37 @@ fn scale_sum(v: &[f32], ld: usize, re_off: usize, im_off: usize, w: usize, param
     y
 }
 
+/// Decay λ_m = sigmoid(a) e^{ib} of the features of head h (Bayes recurrence).
+fn bayes_decay(params: &[f32], decay_off: usize, w: usize, h: usize, hd: usize) -> Vec<(f32, f32)> {
+    (0..hd)
+        .map(|m| {
+            let c = h * hd + m;
+            let r = sigmoid(params[decay_off + c]);
+            let b = params[decay_off + w + c];
+            (r * b.cos(), r * b.sin())
+        })
+        .collect()
+}
+
+/// Features φq = e^{iθq}, φk = e^{iθk} of head h at row r (θq at column h hd + m, θk at w + h hd + m).
+fn bayes_features(theta: &[f32], r: usize, ld: usize, w: usize, h: usize, hd: usize) -> (Vec<(f32, f32)>, Vec<(f32, f32)>) {
+    let f = |off: usize| (0..hd).map(|m| { let t = theta[r * ld + off + h * hd + m]; (t.cos(), t.sin()) }).collect();
+    (f(0), f(w))
+}
+
+/// One step S[m, j] = λ_m S[m, j] + φk[m] v[j] of head h at row r.
+#[allow(clippy::too_many_arguments)]
+fn bayes_step(st: &mut [(f32, f32)], lam: &[(f32, f32)], fk: &[(f32, f32)], v: &[f32], r: usize, ld: usize, w: usize, h: usize, hd: usize) {
+    for m in 0..hd {
+        let ((lr, li), (kr, ki)) = (lam[m], fk[m]);
+        for j in 0..hd {
+            let (vr, vi) = (v[r * ld + h * hd + j], v[r * ld + 2 * w + h * hd + j]);
+            let (sr, si) = st[m * hd + j];
+            st[m * hd + j] = (lr * sr - li * si + kr * vr - ki * vi, lr * si + li * sr + kr * vi + ki * vr);
+        }
+    }
+}
+
 /// Complex scale `c_h` of head h (1 without a scale).
 fn head_scale(params: &[f32], scale: Option<usize>, heads: usize, h: usize) -> (f32, f32) {
     scale.map_or((1.0, 0.0), |off| (params[off + h], params[off + heads + h]))
@@ -542,6 +573,178 @@ impl Backend for CpuBackend {
                 }
             }
         });
+    }
+
+    fn bayes_scan(&self, theta: &Vec<f32>, v: &Vec<f32>, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, _chunk: usize, params: &Vec<f32>, decay_off: usize, out: &mut Vec<f32>, _states: &mut Vec<f32>) {
+        let w = heads * hd;
+        let results: Vec<(usize, usize, Vec<(f32, f32)>)> = (0..rows / seq_len * heads)
+            .into_par_iter()
+            .map(|sh| {
+                let (s, h) = (sh / heads, sh % heads);
+                let lam = bayes_decay(params, decay_off, w, h, hd);
+                let mut st = vec![(0.0f32, 0.0f32); hd * hd];
+                let mut res = vec![(0.0f32, 0.0f32); seq_len * hd];
+                for t in 0..seq_len {
+                    let r = s * seq_len + t;
+                    let (fq, fk) = bayes_features(theta, r, ld, w, h, hd);
+                    bayes_step(&mut st, &lam, &fk, v, r, ld, w, h, hd);
+                    for j in 0..hd {
+                        // N = Σ_m conj(φq[m]) S[m, j]
+                        let (mut nr, mut ni) = (0.0f32, 0.0f32);
+                        for m in 0..hd {
+                            let ((qr, qi), (sr, si)) = (fq[m], st[m * hd + j]);
+                            nr += qr * sr + qi * si;
+                            ni += qr * si - qi * sr;
+                        }
+                        res[t * hd + j] = (nr, ni);
+                    }
+                }
+                (s, h, res)
+            })
+            .collect();
+        for (s, h, res) in results {
+            for t in 0..seq_len {
+                let r = s * seq_len + t;
+                for j in 0..hd {
+                    out[r * ld + h * hd + j] = res[t * hd + j].0;
+                    out[r * ld + 2 * w + h * hd + j] = res[t * hd + j].1;
+                }
+            }
+        }
+    }
+
+    fn bayes_scan_backward(&self, theta: &Vec<f32>, v: &Vec<f32>, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, _chunk: usize, params: &Vec<f32>, decay_off: usize, d_out: &Vec<f32>, _states: &Vec<f32>, _scratch: &mut Vec<f32>, d_theta: &mut Vec<f32>, d_v: &mut Vec<f32>, grads: &mut Vec<f32>) {
+        let w = heads * hd;
+        // Per sequence and head: dθq, dθk (seq_len x hd each), dv (seq_len x hd complex), dλ (hd complex).
+        type Out = (usize, usize, Vec<f32>, Vec<f32>, Vec<(f32, f32)>, Vec<(f64, f64)>);
+        let results: Vec<Out> = (0..rows / seq_len * heads)
+            .into_par_iter()
+            .map(|sh| {
+                let (s, h) = (sh / heads, sh % heads);
+                let lam = bayes_decay(params, decay_off, w, h, hd);
+                // All states S_t, recomputed.
+                let mut states = vec![(0.0f32, 0.0f32); seq_len * hd * hd];
+                let mut st = vec![(0.0f32, 0.0f32); hd * hd];
+                for t in 0..seq_len {
+                    let r = s * seq_len + t;
+                    let (_, fk) = bayes_features(theta, r, ld, w, h, hd);
+                    bayes_step(&mut st, &lam, &fk, v, r, ld, w, h, hd);
+                    states[t * hd * hd..(t + 1) * hd * hd].copy_from_slice(&st);
+                }
+                let (mut dq, mut dk) = (vec![0.0f32; seq_len * hd], vec![0.0f32; seq_len * hd]);
+                let mut dv = vec![(0.0f32, 0.0f32); seq_len * hd];
+                let mut dlam = vec![(0.0f64, 0.0f64); hd];
+                let mut big_r = vec![(0.0f32, 0.0f32); hd * hd];
+                let zero = vec![(0.0f32, 0.0f32); hd * hd];
+                for t in (0..seq_len).rev() {
+                    let r = s * seq_len + t;
+                    let (fq, fk) = bayes_features(theta, r, ld, w, h, hd);
+                    let cur = &states[t * hd * hd..(t + 1) * hd * hd];
+                    let prev = if t > 0 { &states[(t - 1) * hd * hd..t * hd * hd] } else { &zero[..] };
+                    let dn: Vec<(f32, f32)> = (0..hd).map(|j| (d_out[r * ld + h * hd + j], d_out[r * ld + 2 * w + h * hd + j])).collect();
+                    let vt: Vec<(f32, f32)> = (0..hd).map(|j| (v[r * ld + h * hd + j], v[r * ld + 2 * w + h * hd + j])).collect();
+                    for m in 0..hd {
+                        let ((lr, li), (qr, qi)) = (lam[m], fq[m]);
+                        let (mut gqr, mut gqi, mut gkr, mut gki) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                        for j in 0..hd {
+                            let i = m * hd + j;
+                            let ((rr, ri), (gr, gi)) = (big_r[i], dn[j]);
+                            // R = conj(λ) R + dN φq
+                            let nr = lr * rr + li * ri + gr * qr - gi * qi;
+                            let ni = lr * ri - li * rr + gr * qi + gi * qr;
+                            big_r[i] = (nr, ni);
+                            // dφq += conj(dN) S_t,  dφk += R conj(v),  dλ += R conj(S_{t-1})
+                            let (sr, si) = cur[i];
+                            gqr += gr * sr + gi * si;
+                            gqi += gr * si - gi * sr;
+                            let (vr, vi) = vt[j];
+                            gkr += nr * vr + ni * vi;
+                            gki += ni * vr - nr * vi;
+                            let (pr, pi) = prev[i];
+                            dlam[m].0 += (nr * pr + ni * pi) as f64;
+                            dlam[m].1 += (ni * pr - nr * pi) as f64;
+                        }
+                        // dθ = Re(conj(dφ) i φ)
+                        dq[t * hd + m] = -gqr * qi + gqi * qr;
+                        let (kr, ki) = fk[m];
+                        dk[t * hd + m] = -gkr * ki + gki * kr;
+                    }
+                    for j in 0..hd {
+                        // dv = Σ_m R conj(φk)
+                        let (mut ar, mut ai) = (0.0f32, 0.0f32);
+                        for m in 0..hd {
+                            let ((rr, ri), (kr, ki)) = (big_r[m * hd + j], fk[m]);
+                            ar += rr * kr + ri * ki;
+                            ai += ri * kr - rr * ki;
+                        }
+                        dv[t * hd + j] = (ar, ai);
+                    }
+                }
+                (s, h, dq, dk, dv, dlam)
+            })
+            .collect();
+        for (s, h, dq, dk, dv, dlam) in results {
+            for t in 0..seq_len {
+                let r = s * seq_len + t;
+                for m in 0..hd {
+                    d_theta[r * ld + h * hd + m] = dq[t * hd + m];
+                    d_theta[r * ld + w + h * hd + m] = dk[t * hd + m];
+                    d_v[r * ld + h * hd + m] = dv[t * hd + m].0;
+                    d_v[r * ld + 2 * w + h * hd + m] = dv[t * hd + m].1;
+                }
+            }
+            for (m, (gr, gi)) in dlam.into_iter().enumerate() {
+                let c = h * hd + m;
+                let (a, b) = (params[decay_off + c] as f64, params[decay_off + w + c] as f64);
+                let rr = 1.0 / (1.0 + (-a).exp());
+                // λ = r e^{ib}: dL/da = Re(conj(dλ) r(1-r) e^{ib}), dL/db = Re(conj(dλ) i λ)
+                let (er, ei) = (b.cos(), b.sin());
+                grads[decay_off + c] += (rr * (1.0 - rr) * (gr * er + gi * ei)) as f32;
+                grads[decay_off + w + c] += (rr * (gr * -ei + gi * er)) as f32;
+            }
+        }
+    }
+
+    fn group_member_logits(&self, x: &Vec<f32>, row_off: usize, rows: usize, w: usize, params: &Vec<f32>, emb_re: usize, emb_im: usize, bias: usize, groups: &Vec<u32>, group: usize, vocab: usize, logits: &mut Vec<f32>) {
+        logits[..rows * group].par_chunks_mut(group).enumerate().for_each(|(r, l)| {
+            let (gr, xrow) = (groups[row_off + r], row_off + r);
+            if gr == IGNORE_TARGET {
+                l.iter_mut().for_each(|v| *v = 0.0);
+                return;
+            }
+            let xr = &x[xrow * 2 * w..(xrow + 1) * 2 * w];
+            for (b, out) in l.iter_mut().enumerate() {
+                let v = gr as usize * group + b;
+                *out = if v >= vocab {
+                    -1e30
+                } else {
+                    (0..w).map(|j| xr[j] * params[emb_re + v * w + j] + xr[w + j] * params[emb_im + v * w + j]).sum::<f32>() + params[bias + v]
+                };
+            }
+        });
+    }
+
+    fn group_member_logits_backward(&self, d_logits: &Vec<f32>, x: &Vec<f32>, row_off: usize, rows: usize, w: usize, params: &Vec<f32>, emb_re: usize, emb_im: usize, bias: usize, groups: &Vec<u32>, group: usize, vocab: usize, dx: &mut Vec<f32>, grads: &mut Vec<f32>) {
+        for r in 0..rows {
+            let (ga, xr) = (groups[row_off + r], row_off + r);
+            if ga == IGNORE_TARGET {
+                continue;
+            }
+            for b in 0..group {
+                let v = ga as usize * group + b;
+                let g = d_logits[r * group + b];
+                if v >= vocab || g == 0.0 {
+                    continue;
+                }
+                for j in 0..w {
+                    dx[xr * 2 * w + j] += g * params[emb_re + v * w + j];
+                    dx[xr * 2 * w + w + j] += g * params[emb_im + v * w + j];
+                    grads[emb_re + v * w + j] += g * x[xr * 2 * w + j];
+                    grads[emb_im + v * w + j] += g * x[xr * 2 * w + w + j];
+                }
+                grads[bias + v] += g;
+            }
+        }
     }
 
     fn rms_norm(&self, x: &Vec<f32>, rows: usize, w: usize, eps: f32, params: &Vec<f32>, gamma_off: usize, y: &mut Vec<f32>, stats: &mut Vec<f32>) {

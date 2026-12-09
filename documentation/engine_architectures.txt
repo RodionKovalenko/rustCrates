@@ -97,6 +97,12 @@ Komplexe Norm (pro Token, über die w Kanäle; γ, β komplex pro Kanal; mean_j 
                                                      jedes Token wählt, wie stark es nahe / ferne Skalen nutzt)
     u = z ⊙ splitSiLU(g)
     m_out = u · Wo_mix                               (w -> w, komplex)
+    Art des Wavelets: diskret (Abtastwerte über Tokens), dyadische Skalen 2^s mit "à-trous"-Abständen (Lücken
+    zwischen den Taps), kausal. Die Taps starten als komplexes Morlet-Wavelet (Gauß-Hülle über die 8 Taps mal
+    e^{−iωk}, Frequenz ω = π·j/w je Kanal j) und werden danach frei gelernt; nach dem Training sind es also
+    gelernte komplexe Filter, die als diskrete Näherung einer stetigen Wavelet-Transformation (CWT) beginnen.
+    (Die Startwerte des Embeddings stammen dagegen aus der Wavelet-Bibliothek des Projekts:
+    decompose_in_wavelet_2d_levels mit diskretem DB1/Haar-Wavelet.)
     hybrid:   Schichten 1, 3, 5, ... (gezählt ab 0) haben NUR den Mischer, keine Attention
     hybrid2:  nur die Schichten 2, 5, 8, 11 haben Attention, alle anderen NUR den Mischer (2 : 1)
     parallel: jede Schicht hat Attention UND Mischer
@@ -556,3 +562,79 @@ Alle Gewichte sind komplex; reell ist nur der Ausgabe-Bias b_v.
   Argument bzw. LEARNING_RATE im Notebook). Trainingsbefehl:
     ENGINE_ARCH=herm-wo-all-wav-hybrid wav-transformer engine-pretrain <shards> 9000 16 0.0006 new - f16
   Die trainierten Gewichte liegen nicht im Repository, sondern in der Kaggle-Ausgabe (model/engine_lm.*).
+
+
+11. BAYES-MODELLE (Runde 5, Entwurf vom 09.12.2026)
+--------------------------------------------------
+Ziel: Attention und volle Ausgabeschicht ersetzen, ohne T x T-Matrix und ohne Softmax über das ganze Vokabular.
+Das beste Modell herm-wo-all-wav-hybrid bleibt unverändert; die drei neuen Presets bauen auf herm-wo-all auf.
+
+11a. Attention als Bayes-Regel
+
+  Softmax-Attention ist eine Posterior-Verteilung über die früheren Positionen:
+    P(s | t) = exp(score(t,s)) / Σ_s' exp(score(t,s')),     y_t = Σ_s P(s | t) v_s = E[v | t].
+  Mit einem Merkmalsprodukt k(q, k) ≈ φ(q)^H φ(k) statt exp(score) lassen sich Zähler und Nenner als laufende
+  Summen schreiben (gesammelte Evidenz), also als Rekurrenz mit festem Zustand statt einer T x T-Matrix.
+
+11b. Bayes-Schicht (bayes_layers; Code: layer_forward, Operation bayes_scan)
+
+  h = RMSNorm(x)
+
+  # komplexe Fourier-Merkmale (Bochner: Ähnlichkeitskern = Mittel komplexer Schwingungen);
+  # Wθ komplex w → 2w, davon nur der Realteil: θ = Re(h·Wθ)
+  [θq | θk] = Re(h · Wθ)
+  φq = e^{i·θq},  φk = e^{i·θk}                  Betrag 1, hd = 64 Merkmale pro Head
+
+  # Werte und Gate wie im Mischer: komplex w → 2w
+  [v | g] = h · Wvg
+
+  # komplexe gedämpfte Rekurrenz pro Head (Zustand hd x hd komplex):
+  # λ_m = sigmoid(a_m) · e^{i·b_m}: |λ| = Gedächtnis, Winkel = Rotation pro Token (Position als Phase)
+  S_t = λ ⊙ S_{t−1} + φk_t ⊗ v_t                (alte Evidenz gedämpft und gedreht: Prior "neuer ist wahrscheinlicher")
+
+  # hermitesches Auslesen (konjugierte Query-Merkmale)
+  N_t = φq_t^H · S_t = Σ_m conj(φq_t[m]) · S_t[m, :]
+
+  u = N ⊙ splitSiLU(g)
+  y = RMSNorm(u)                                 komplexe RMS-Norm (γ, β komplex) = hermitesche Normierung
+  out = y · Wo_b                                 komplex w → w
+  mid = x + out
+
+  - Startwerte: |λ| von 0,9 bis 0,999 über die Merkmale eines Heads (Gedächtnis ~10 bis ~1000 Tokens), Winkel
+    10000^(−m/hd) rad pro Token (wie RoPE); Wθ, Wvg, Wo Xavier (Wo × 1/sqrt(2L)).
+  - Statt des exakten Bayes-Nenners Σ φq^H φk (kann bei komplexen Merkmalen nahe 0 werden) normiert die
+    RMS-Norm das Ergebnis; das ist stabil (so auch RetNet, GLA, Mamba-2).
+  - Aufwand O(T · hd²) pro Head statt O(T²); keine Matrix der Größe T x T, Zustand fester Größe.
+  - Parameter pro Bayes-Schicht ≈ 0,66 M (Attention-Schicht 0,52 M, Wavelet-Mischer 0,42 M).
+  - Rückwärts (von Hand): R_t = conj(λ) R_{t+1} + dN_t φq_t; dφq = conj(dN) S_t, dφk = R conj(v), dv = R conj(φk),
+    dλ = R conj(S_{t−1}); dθ = Re(conj(dφ) · i·φ). GPU: ein Block pro (Sequenz, Head), ein Thread pro Wertkanal;
+    Zustände am Ende jedes Abschnitts (64 Positionen) gespeichert und in der Rückwärtsrichtung neu berechnet.
+
+11c. Faktorisierte Ausgabe (factorized_head; Kettenregel der Wahrscheinlichkeit)
+
+  Token v = (Gruppe a, Mitglied b), a = v / B, b = v mod B, B = ceil(sqrt(V)), A = ceil(V / B)
+  (V = 50.282: A = 224, B = 225; V = 32.000: A = B = 179).
+
+    P(v | x) = P(a | x) · P(b | a, x)
+    P(a | x)    = softmax_a( Re⟨x, G_a⟩ + c_a )                  Gruppentabelle G komplex (A x w), Start = Mittel der Mitglieder
+    P(b | a, x) = softmax über die Mitglieder von a ( Re⟨x, e_v⟩ + b_v )   Embedding mitbenutzt (tied)
+
+  - Exakte Wahrscheinlichkeit (keine Näherung): jedes der V Tokens bleibt erreichbar, das Vokabular bleibt voll
+    (auch größer für mehrsprachige Modelle möglich).
+  - Training: A + B statt V Bewertungen pro Position (V = 32.000: 358 statt 32.000, ~90x weniger).
+  - Generierung: log P(v) = log P(a) + log P(b | a) für alle v (eine Position, billig).
+  - Grenze: Gruppen nach Token-Nummer (BPE-Nummern folgen ungefähr der Häufigkeit); besser wären Gruppen
+    ähnlicher Tokens (z. B. Clustering der Embeddings eines trainierten Modells) – nächster Schritt.
+
+11d. Die Vergleichsmodelle
+
+  Preset         Schichten (0 … 11)                             Ausgabe        Parameter (gesamt / Schichten)
+  herm-wo-all-wav-hybrid  Attention gerade, Wavelet-Mischer ungerade   voll (tied)    50,4 / 24,6 M   (bestes, unverändert)
+  bayes-hybrid   Attention gerade, Bayes ungerade                voll (tied)    51,8 / 26,0 M
+  bayes-2attn    Attention nur in 5 und 11, sonst Bayes           faktorisiert   52,5 / 26,6 M
+  bayes-noattn   Bayes in allen 12 Schichten                      faktorisiert   52,7 / 26,8 M
+
+  bayes-hybrid vergleicht nur die Bayes-Schicht mit dem Wavelet-Mischer (alles andere gleich); bayes-2attn und
+  bayes-noattn zeigen, wie viel echte Attention nötig ist, zusammen mit der faktorisierten Ausgabe.
+  Tests: Gradientenprüfung (finite Differenzen) aller drei Modelle und gezielt für λ, Wθ, Wvg, Norm und
+  Gruppentabelle; P(v) summiert über alle V zu 1; CPU/GPU-Vergleich im GPU-Selbsttest vor jedem Lauf.

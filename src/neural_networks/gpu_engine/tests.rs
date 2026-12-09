@@ -7,7 +7,7 @@ use super::{
 };
 
 fn tiny() -> EngineConfig {
-    EngineConfig { vocab_size: 40, width: 32, layers: 2, heads: 2, ffn_hidden: 24, window: 3, seq_len: 8, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, real: false, tokenizer: String::new() }
+    EngineConfig { vocab_size: 40, width: 32, layers: 2, heads: 2, ffn_hidden: 24, window: 3, seq_len: 8, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, bayes_layers: crate::neural_networks::gpu_engine::model::BayesLayers::None, factorized_head: false, real: false, tokenizer: String::new() }
 }
 
 fn real_tiny(window: usize) -> EngineConfig {
@@ -338,6 +338,12 @@ fn every_architecture_variant_has_exact_gradients() {
     check_architecture(EngineConfig { wavelet_mixer: super::model::WaveletMixer::Hybrid, selective_mixer: true, ..all.clone() });
     check_architecture(EngineConfig { wavelet_mixer: super::model::WaveletMixer::Hybrid2, layers: 3, ..all.clone() });
     check_architecture(EngineConfig { wavelet_mixer: super::model::WaveletMixer::Hybrid2, layers: 3, qk_norm: true, value_phase: true, selective_mixer: true, ..all.clone() });
+    // Round 5: Bayes recurrence (hybrid, two attention layers of four, no attention) and the factorized output.
+    use super::model::BayesLayers;
+    check_architecture(EngineConfig { bayes_layers: BayesLayers::Hybrid, ..all.clone() });
+    check_architecture(EngineConfig { bayes_layers: BayesLayers::TwoAttention, layers: 4, factorized_head: true, ..all.clone() });
+    check_architecture(EngineConfig { bayes_layers: BayesLayers::NoAttention, factorized_head: true, ..all.clone() });
+    check_architecture(EngineConfig { factorized_head: true, ..all.clone() });
     // The real control model (window 3 and full).
     for window in [3, 8] {
         check_architecture(real_tiny(window));
@@ -353,7 +359,7 @@ fn old_checkpoint_configs_load_as_the_rm_architecture() {
     let german = EngineConfig { tokenizer: "src/neural_networks/tokenizers/german_bpe_32k.json".into(), vocab_size: 32000, ..EngineConfig::default() };
     assert_eq!(serde_json::from_str::<EngineConfig>(&serde_json::to_string(&german).unwrap()).unwrap(), german);
     assert!(Layout::new(&config).final_norm.is_none());
-    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "herm-wo-all-wav-hybrid2-qk-sel", "real"] {
+    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "herm-wo-all-wav-hybrid2-qk-sel", "bayes-hybrid", "bayes-2attn", "bayes-noattn", "real"] {
         assert_eq!(EngineConfig::preset(name).unwrap().seq_len, 512);
     }
     // The real control model has about the parameters of the complex one.
@@ -609,6 +615,37 @@ fn round3_parameters_have_exact_gradients() {
 }
 
 #[test]
+fn bayes_and_factorized_parameters_have_exact_gradients() {
+    use super::model::BayesLayers;
+    let base = EngineConfig { vocab_size: 40, width: 16, layers: 2, heads: 2, ffn_hidden: 12, window: 16, seq_len: 16, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: true, attention_output: true, rms_norm: true, scaled_init: true, tied_head: true, ..tiny() };
+    let w = base.width;
+    // No attention: decay (|λ| logits and angles of both heads), Fourier weights Wθ (q and k columns, re and im),
+    // value weights, the readout norm, and the group table of the factorized output.
+    let config = EngineConfig { bayes_layers: BayesLayers::NoAttention, factorized_head: true, ..base.clone() };
+    let mut entries: Vec<(String, usize)> = [0, 5, 8, 15].iter().flat_map(|&c| [("layer0.bayes.decay".to_string(), c), ("layer0.bayes.decay".to_string(), w + c)]).collect();
+    for part in ["re", "im"] {
+        entries.extend([(1, 2), (6, 9), (11, w + 4), (14, w + 13)].map(|(row, col)| (format!("layer1.bayes.wtheta.{part}"), row * 2 * w + col)));
+        entries.extend([(3, 1), (9, 12)].map(|(row, col)| (format!("layer0.bayes.wvg.{part}"), row * 2 * w + col)));
+        entries.extend([0, 17, 33].map(|k| (format!("groups.{part}"), k)));
+    }
+    entries.extend([1, 18].map(|k| ("layer1.bayes.norm.gamma.im".to_string(), k % w)));
+    entries.extend([0, 3, 5].map(|k| ("groups.bias".to_string(), k)));
+    assert!(check_entries(&config, &entries, 1e-2) >= 24);
+}
+
+#[test]
+fn factorized_output_is_a_distribution_over_the_whole_vocabulary() {
+    // log P(v) from next_token_logits: exp sums to 1 over all V tokens (A groups x B members, last group partial).
+    let config = EngineConfig { vocab_size: 47, width: 16, layers: 2, heads: 2, ffn_hidden: 12, window: 8, seq_len: 8, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: true, attention_output: true, rms_norm: true, tied_head: true, factorized_head: true, bayes_layers: super::model::BayesLayers::Hybrid, ..tiny() };
+    assert_eq!(config.output_groups(), (7, 7));
+    let mut model = Model::new(CpuBackend, config.clone(), 4);
+    let logp = model.next_token_logits(&[3, 9, 12]);
+    assert_eq!(logp.len(), 47);
+    let total: f64 = logp.iter().map(|l| (*l as f64).exp()).sum();
+    assert!((total - 1.0).abs() < 1e-4, "{total}");
+}
+
+#[test]
 fn value_phase_round_trips_and_head_norm_normalizes() {
     use super::backend::Backend;
     // phase_rotate(+1) then (-1) is the identity and keeps every |v|.
@@ -858,7 +895,7 @@ mod cuda_backend {
     /// Loss and every gradient of the CUDA backend against the CPU backend (same parameters, same batch).
     /// `grad_scale` is the loss scale of the GPU pass (as in training with f16 GEMMs); its gradients are divided by it.
     fn compare(precision: Precision, tolerance: f64, grad_scale: f32) {
-        let rm = EngineConfig { vocab_size: 300, width: 64, layers: 2, heads: 4, ffn_hidden: 96, window: 5, seq_len: 32, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, real: false, tokenizer: String::new() };
+        let rm = EngineConfig { vocab_size: 300, width: 64, layers: 2, heads: 4, ffn_hidden: 96, window: 5, seq_len: 32, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, bayes_layers: crate::neural_networks::gpu_engine::model::BayesLayers::None, factorized_head: false, real: false, tokenizer: String::new() };
         let new = EngineConfig { window: 32, complex_values: true, standard_residual: true, standard_rope: true, ..rm.clone() };
         let real = EngineConfig { width: 48, heads: 4, ffn_hidden: 80, real: true, ..new.clone() };
         let herm_wo = EngineConfig { hermitian_scores: true, attention_output: true, ..new.clone() };
@@ -869,7 +906,11 @@ mod cuda_backend {
         let vphase = EngineConfig { value_phase: true, ..all.clone() };
         let selective = EngineConfig { wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::Hybrid, selective_mixer: true, ..all.clone() };
         let hybrid2 = EngineConfig { wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::Hybrid2, layers: 3, qk_norm: true, value_phase: true, selective_mixer: true, ..all.clone() };
-        for config in [rm, new, herm_wo, all, hybrid, parallel, qknorm, vphase, selective, hybrid2, real] {
+        use crate::neural_networks::gpu_engine::model::BayesLayers;
+        let bayes_hybrid = EngineConfig { bayes_layers: BayesLayers::Hybrid, ..all.clone() };
+        let bayes_two = EngineConfig { bayes_layers: BayesLayers::TwoAttention, layers: 4, factorized_head: true, ..all.clone() };
+        let bayes_none = EngineConfig { bayes_layers: BayesLayers::NoAttention, factorized_head: true, ..all.clone() };
+        for config in [rm, new, herm_wo, all, hybrid, parallel, qknorm, vphase, selective, hybrid2, bayes_hybrid, bayes_two, bayes_none, real] {
             compare_config(precision, tolerance, grad_scale, config);
         }
     }
@@ -956,7 +997,7 @@ fn german_tokenizer_loads_in_rust_and_round_trips() {
 #[test]
 #[ignore]
 fn print_preset_parameter_counts() {
-    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "herm-wo-all-wav-hybrid2-qk-sel", "real"] {
+    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "herm-wo-all-wav-hybrid2-qk-sel", "bayes-hybrid", "bayes-2attn", "bayes-noattn", "real"] {
         let (total, layers) = Layout::new(&EngineConfig::preset(name).unwrap()).parameter_counts();
         println!("PRESET {name}: {:.1} M total, {:.1} M in the layers", total as f64 / 1e6, layers as f64 / 1e6);
     }

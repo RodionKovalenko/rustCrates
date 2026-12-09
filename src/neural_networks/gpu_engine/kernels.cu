@@ -598,3 +598,182 @@ extern "C" __global__ void phase_rotate(float* buf, i64 ld, i64 re_off, i64 im_o
         buf[r * ld + im_off + col] = vr * sn + vi * c;
     }
 }
+
+// ── Bayes recurrence (complex linear attention with forgetting) ──
+// One block per (sequence, head), one thread per value channel j (blockDim = hd <= BAYES_MAX). Thread j keeps the
+// column S[:, j] of the state; the features of step t are computed once per block in shared memory (thread m: φ[m]).
+
+#define BAYES_MAX 128
+
+// Sum over the lanes of a warp that holds n = min(blockDim, 32) threads (n a power of two or 32).
+__device__ __forceinline__ float bayes_warp_sum(float v, unsigned mask, int n) {
+    for (int o = 16; o > 0; o >>= 1)
+        if (o < n) v += __shfl_xor_sync(mask, v, o);
+    return v;
+}
+
+__device__ __forceinline__ void bayes_lambda(const float* params, i64 decay_off, i64 w, i64 c, float* lr, float* li) {
+    float r = sigmoid_f(params[decay_off + c]), b = params[decay_off + w + c];
+    *lr = r * cosf(b);
+    *li = r * sinf(b);
+}
+
+extern "C" __global__ void bayes_scan(const float* theta, const float* v, i64 ld, i64 seq_len, i64 heads, i64 hd, i64 chunk, const float* params, i64 decay_off, float* out, float* states) {
+    __shared__ float qr_s[BAYES_MAX], qi_s[BAYES_MAX], kr_s[BAYES_MAX], ki_s[BAYES_MAX], lr_s[BAYES_MAX], li_s[BAYES_MAX];
+    i64 bh = blockIdx.x, s = bh / heads, h = bh % heads, j = threadIdx.x, w = heads * hd;
+    i64 chunks = (seq_len + chunk - 1) / chunk;
+    bayes_lambda(params, decay_off, w, h * hd + j, &lr_s[j], &li_s[j]);
+    float sr[BAYES_MAX], si[BAYES_MAX];
+    for (i64 m = 0; m < hd; m++) { sr[m] = 0.0f; si[m] = 0.0f; }
+    for (i64 t = 0; t < seq_len; t++) {
+        i64 r = s * seq_len + t;
+        __syncthreads();
+        float tq = theta[r * ld + h * hd + j], tk = theta[r * ld + w + h * hd + j];
+        qr_s[j] = cosf(tq); qi_s[j] = sinf(tq); kr_s[j] = cosf(tk); ki_s[j] = sinf(tk);
+        __syncthreads();
+        float vr = v[r * ld + h * hd + j], vi = v[r * ld + 2 * w + h * hd + j];
+        float nr = 0.0f, ni = 0.0f;
+        for (i64 m = 0; m < hd; m++) {
+            float a = lr_s[m] * sr[m] - li_s[m] * si[m] + kr_s[m] * vr - ki_s[m] * vi;
+            float b = lr_s[m] * si[m] + li_s[m] * sr[m] + kr_s[m] * vi + ki_s[m] * vr;
+            sr[m] = a; si[m] = b;
+            nr += qr_s[m] * a + qi_s[m] * b;
+            ni += qr_s[m] * b - qi_s[m] * a;
+        }
+        out[r * ld + h * hd + j] = nr;
+        out[r * ld + 2 * w + h * hd + j] = ni;
+        if ((t + 1) % chunk == 0 || t == seq_len - 1) {
+            float* st = states + (((bh * hd + j) * chunks + t / chunk) * hd) * 2;
+            for (i64 m = 0; m < hd; m++) { st[2 * m] = sr[m]; st[2 * m + 1] = si[m]; }
+        }
+    }
+}
+
+// Same blocks: chunks from the last to the first; within a chunk the states are recomputed from the checkpoint of the
+// previous chunk into this thread's scratch, then walked backwards with R_t = conj(λ) R_{t+1} + dN_t φq_t.
+extern "C" __global__ void bayes_scan_backward(const float* theta, const float* v, i64 ld, i64 seq_len, i64 heads, i64 hd, i64 chunk, const float* params, i64 decay_off, const float* d_out, const float* states, float* scratch, float* d_theta, float* d_v, float* grads) {
+    __shared__ float qr_s[BAYES_MAX], qi_s[BAYES_MAX], kr_s[BAYES_MAX], ki_s[BAYES_MAX], lr_s[BAYES_MAX], li_s[BAYES_MAX];
+    // Per-warp partial sums of dφq, dφk (re, im) per feature, summed by thread m after each step.
+    __shared__ float part[4][BAYES_MAX / 32][BAYES_MAX];
+    i64 bh = blockIdx.x, s = bh / heads, h = bh % heads, j = threadIdx.x, w = heads * hd;
+    i64 chunks = (seq_len + chunk - 1) / chunk;
+    int lanes = blockDim.x < 32 ? blockDim.x : 32, warp = threadIdx.x / 32, warps = (blockDim.x + 31) / 32;
+    unsigned mask = lanes == 32 ? 0xffffffffu : ((1u << lanes) - 1u);
+    bool lead = (threadIdx.x % 32) == 0;
+    bayes_lambda(params, decay_off, w, h * hd + j, &lr_s[j], &li_s[j]);
+    float rr[BAYES_MAX], ri[BAYES_MAX], dlr[BAYES_MAX], dli[BAYES_MAX], sr[BAYES_MAX], si[BAYES_MAX];
+    for (i64 m = 0; m < hd; m++) { rr[m] = 0.0f; ri[m] = 0.0f; dlr[m] = 0.0f; dli[m] = 0.0f; }
+    float* my = scratch + (bh * hd + j) * chunk * hd * 2;
+    for (i64 c = chunks - 1; c >= 0; c--) {
+        i64 start = c * chunk, end = start + chunk < seq_len ? start + chunk : seq_len;
+        const float* init = c > 0 ? states + (((bh * hd + j) * chunks + c - 1) * hd) * 2 : 0;
+        for (i64 m = 0; m < hd; m++) { sr[m] = init ? init[2 * m] : 0.0f; si[m] = init ? init[2 * m + 1] : 0.0f; }
+        for (i64 t = start; t < end; t++) {
+            i64 r = s * seq_len + t;
+            __syncthreads();
+            float tk = theta[r * ld + w + h * hd + j];
+            kr_s[j] = cosf(tk); ki_s[j] = sinf(tk);
+            __syncthreads();
+            float vr = v[r * ld + h * hd + j], vi = v[r * ld + 2 * w + h * hd + j];
+            float* cur = my + (t - start) * hd * 2;
+            for (i64 m = 0; m < hd; m++) {
+                float a = lr_s[m] * sr[m] - li_s[m] * si[m] + kr_s[m] * vr - ki_s[m] * vi;
+                float b = lr_s[m] * si[m] + li_s[m] * sr[m] + kr_s[m] * vi + ki_s[m] * vr;
+                sr[m] = a; si[m] = b; cur[2 * m] = a; cur[2 * m + 1] = b;
+            }
+        }
+        for (i64 t = end - 1; t >= start; t--) {
+            i64 r = s * seq_len + t;
+            __syncthreads();
+            float tq = theta[r * ld + h * hd + j], tk = theta[r * ld + w + h * hd + j];
+            qr_s[j] = cosf(tq); qi_s[j] = sinf(tq); kr_s[j] = cosf(tk); ki_s[j] = sinf(tk);
+            __syncthreads();
+            float gr = d_out[r * ld + h * hd + j], gi = d_out[r * ld + 2 * w + h * hd + j];
+            float vr = v[r * ld + h * hd + j], vi = v[r * ld + 2 * w + h * hd + j];
+            const float* cur = my + (t - start) * hd * 2;
+            const float* prev = t > start ? my + (t - start - 1) * hd * 2 : init;
+            float dvr = 0.0f, dvi = 0.0f;
+            for (i64 m = 0; m < hd; m++) {
+                float nr = lr_s[m] * rr[m] + li_s[m] * ri[m] + gr * qr_s[m] - gi * qi_s[m];
+                float ni = lr_s[m] * ri[m] - li_s[m] * rr[m] + gr * qi_s[m] + gi * qr_s[m];
+                rr[m] = nr; ri[m] = ni;
+                float csr = cur[2 * m], csi = cur[2 * m + 1];
+                float a0 = bayes_warp_sum(gr * csr + gi * csi, mask, lanes);
+                float a1 = bayes_warp_sum(gr * csi - gi * csr, mask, lanes);
+                float a2 = bayes_warp_sum(nr * vr + ni * vi, mask, lanes);
+                float a3 = bayes_warp_sum(ni * vr - nr * vi, mask, lanes);
+                if (lead) { part[0][warp][m] = a0; part[1][warp][m] = a1; part[2][warp][m] = a2; part[3][warp][m] = a3; }
+                dvr += nr * kr_s[m] + ni * ki_s[m];
+                dvi += ni * kr_s[m] - nr * ki_s[m];
+                if (prev) {
+                    float pr = prev[2 * m], pi = prev[2 * m + 1];
+                    dlr[m] += nr * pr + ni * pi;
+                    dli[m] += ni * pr - nr * pi;
+                }
+            }
+            d_v[r * ld + h * hd + j] = dvr;
+            d_v[r * ld + 2 * w + h * hd + j] = dvi;
+            __syncthreads();
+            float dqr = 0.0f, dqi = 0.0f, dkr = 0.0f, dki = 0.0f;
+            for (int k = 0; k < warps; k++) { dqr += part[0][k][j]; dqi += part[1][k][j]; dkr += part[2][k][j]; dki += part[3][k][j]; }
+            d_theta[r * ld + h * hd + j] = -dqr * qi_s[j] + dqi * qr_s[j];
+            d_theta[r * ld + w + h * hd + j] = -dkr * ki_s[j] + dki * kr_s[j];
+        }
+    }
+    for (i64 m = 0; m < hd; m++) {
+        i64 c = h * hd + m;
+        float rd = sigmoid_f(params[decay_off + c]), b = params[decay_off + w + c];
+        float er = cosf(b), ei = sinf(b);
+        atomicAdd(grads + decay_off + c, rd * (1.0f - rd) * (dlr[m] * er + dli[m] * ei));
+        atomicAdd(grads + decay_off + w + c, rd * (-dlr[m] * ei + dli[m] * er));
+    }
+}
+
+// ── Factorized output: logits of the members of each row's group ──
+
+extern "C" __global__ void group_member_logits(const float* x, i64 row_off, i64 rows, i64 w, const float* params, i64 er, i64 ei, i64 bias, const unsigned int* groups, i64 group, i64 vocab, float* logits) {
+    GRID_STRIDE(idx, rows * group) {
+        i64 r = idx / group, b = idx % group, xr = row_off + r;
+        unsigned int a = groups[xr];
+        if (a == 0xffffffffu) { logits[idx] = 0.0f; continue; }
+        i64 v = (i64)a * group + b;
+        if (v >= vocab) { logits[idx] = -1e30f; continue; }
+        float acc = 0.0f;
+        for (i64 k = 0; k < w; k++) acc += x[xr * 2 * w + k] * params[er + v * w + k] + x[xr * 2 * w + w + k] * params[ei + v * w + k];
+        logits[idx] = acc + params[bias + v];
+    }
+}
+
+// dx: one thread per (row, column of the planar row).
+extern "C" __global__ void group_member_dx(const float* d_logits, i64 row_off, i64 rows, i64 w, const float* params, i64 er, i64 ei, const unsigned int* groups, i64 group, i64 vocab, float* dx) {
+    GRID_STRIDE(idx, rows * 2 * w) {
+        i64 r = idx / (2 * w), k = idx % (2 * w), xr = row_off + r;
+        unsigned int a = groups[xr];
+        if (a == 0xffffffffu) continue;
+        i64 table = k < w ? er : ei, kk = k < w ? k : k - w;
+        float acc = 0.0f;
+        for (i64 b = 0; b < group; b++) {
+            i64 v = (i64)a * group + b;
+            if (v >= vocab) break;
+            acc += d_logits[r * group + b] * params[table + v * w + kk];
+        }
+        dx[xr * 2 * w + k] += acc;
+    }
+}
+
+// Embedding and bias gradients: one thread per (row, member), atomic adds.
+extern "C" __global__ void group_member_grads(const float* d_logits, const float* x, i64 row_off, i64 rows, i64 w, i64 er, i64 ei, i64 bias, const unsigned int* groups, i64 group, i64 vocab, float* grads) {
+    GRID_STRIDE(idx, rows * group) {
+        i64 r = idx / group, b = idx % group, xr = row_off + r;
+        unsigned int a = groups[xr];
+        if (a == 0xffffffffu) continue;
+        i64 v = (i64)a * group + b;
+        float g = d_logits[idx];
+        if (v >= vocab || g == 0.0f) continue;
+        for (i64 k = 0; k < w; k++) {
+            atomicAdd(grads + er + v * w + k, g * x[xr * 2 * w + k]);
+            atomicAdd(grads + ei + v * w + k, g * x[xr * 2 * w + w + k]);
+        }
+        atomicAdd(grads + bias + v, g);
+    }
+}

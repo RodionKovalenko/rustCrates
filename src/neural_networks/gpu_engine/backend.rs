@@ -238,6 +238,33 @@ pub trait Backend {
     #[allow(clippy::too_many_arguments)]
     fn phase_rotate(&self, buf: &mut Self::Buf, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, base: f32, sign: f32);
 
+    /// Bayes recurrence (complex linear attention with forgetting), per sequence and head h, over the rows of a
+    /// sequence (t = r % seq_len), with w = heads hd and c = h hd + m, j < hd:
+    ///   φq_t[m] = exp(i θ[t, c]),  φk_t[m] = exp(i θ[t, w + c])           (θ real, row stride `ld`)
+    ///   λ_m = sigmoid(a_c) exp(i b_c)                                      (a = params[decay_off + c], b = params[decay_off + w + c])
+    ///   S_t[m, j] = λ_m S_{t-1}[m, j] + φk_t[m] v_t[j]                     (v: re col h hd + j, im col 2w + h hd + j)
+    ///   N_t[j]   = Σ_m conj(φq_t[m]) S_t[m, j]                              (written to `out`, same columns as v)
+    /// `states` keeps S at the end of every chunk of `chunk` positions for the backward pass (GPU; the CPU
+    /// recomputes); size sequences x heads x hd x ceil(seq_len / chunk) x hd x 2.
+    #[allow(clippy::too_many_arguments)]
+    fn bayes_scan(&self, theta: &Self::Buf, v: &Self::Buf, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, chunk: usize, params: &Self::Buf, decay_off: usize, out: &mut Self::Buf, states: &mut Self::Buf);
+    /// Backward pass of `bayes_scan` for the gradient `d_out` (columns of `out`): writes dθ (the columns of θ) into
+    /// `d_theta` and dv (the v columns) into `d_v` (other columns untouched), adds the decay gradients to `grads`.
+    /// `scratch`: sequences x heads x hd x chunk x hd x 2 floats.
+    #[allow(clippy::too_many_arguments)]
+    fn bayes_scan_backward(&self, theta: &Self::Buf, v: &Self::Buf, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, chunk: usize, params: &Self::Buf, decay_off: usize, d_out: &Self::Buf, states: &Self::Buf, scratch: &mut Self::Buf, d_theta: &mut Self::Buf, d_v: &mut Self::Buf, grads: &mut Self::Buf);
+
+    /// Factorized output, second factor: for rows r < `rows` (x row and group id at row_off + r; logits row r) with
+    /// group a = groups[row_off + r] (IGNORE_TARGET: row of zeros),
+    /// `logits[r, b] = x_re · Er[v] + x_im · Ei[v] + bias[v]` for v = a group + b < vocab (b < group; −1e30 for
+    /// v ≥ vocab). x: planar rows (2w).
+    #[allow(clippy::too_many_arguments)]
+    fn group_member_logits(&self, x: &Self::Buf, row_off: usize, rows: usize, w: usize, params: &Self::Buf, emb_re: usize, emb_im: usize, bias: usize, groups: &Self::Ids, group: usize, vocab: usize, logits: &mut Self::Buf);
+    /// Backward pass of `group_member_logits` for the logit gradient `d_logits`: adds dx to `dx` and the embedding
+    /// and bias gradients to `grads`.
+    #[allow(clippy::too_many_arguments)]
+    fn group_member_logits_backward(&self, d_logits: &Self::Buf, x: &Self::Buf, row_off: usize, rows: usize, w: usize, params: &Self::Buf, emb_re: usize, emb_im: usize, bias: usize, groups: &Self::Ids, group: usize, vocab: usize, dx: &mut Self::Buf, grads: &mut Self::Buf);
+
     /// Softmax cross-entropy of `rows x vocab` logits against `targets[t_off ..]`: returns the summed loss and
     /// replaces the logits by `scale * (softmax - onehot)` (the gradient of `scale * loss`). Rows whose target is
     /// `IGNORE_TARGET` add no loss and get a zero gradient.

@@ -22,7 +22,8 @@ const KERNEL_NAMES: &[&str] = &[
     "layer_norm_backward", "rope_to_heads", "rope_from_heads", "softmax_window", "softmax_window_backward", "attention_residual", "real_part_scaled",
     "gated", "gated_backward", "leaky_residual", "leaky_residual_backward", "cross_entropy", "embed", "embed_backward", "adamw",
     "rms_norm", "rms_norm_backward", "swiglu", "swiglu_backward", "rope_rows", "wavelet_conv", "wavelet_conv_backward_input", "wavelet_conv_backward_taps",
-    "wavelet_conv_backward_gates", "head_norm", "head_norm_backward", "phase_rotate",
+    "wavelet_conv_backward_gates", "head_norm", "head_norm_backward", "phase_rotate", "bayes_scan", "bayes_scan_backward",
+    "group_member_logits", "group_member_dx", "group_member_grads",
 ];
 
 const THREADS: u32 = 256;
@@ -378,6 +379,35 @@ impl Backend for CudaBackend {
     fn phase_rotate(&self, buf: &mut CudaSlice<f32>, ld: usize, re_off: usize, im_off: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, base: f32, sign: f32) {
         let a = [ld, re_off, im_off, rows, seq_len, heads, hd].map(|x| x as i64);
         unsafe { self.stream.launch_builder(self.f("phase_rotate")).arg(buf).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(&a[5]).arg(&a[6]).arg(&base).arg(&sign).launch(grid(rows * heads * hd)) }.expect("phase_rotate");
+    }
+
+    fn bayes_scan(&self, theta: &CudaSlice<f32>, v: &CudaSlice<f32>, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, chunk: usize, params: &CudaSlice<f32>, decay_off: usize, out: &mut CudaSlice<f32>, states: &mut CudaSlice<f32>) {
+        assert!(hd <= 128, "bayes_scan: head_dim at most 128");
+        let a = [ld, seq_len, heads, hd, chunk, decay_off].map(|x| x as i64);
+        let config = LaunchConfig { grid_dim: ((rows / seq_len * heads) as u32, 1, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
+        unsafe { self.stream.launch_builder(self.f("bayes_scan")).arg(theta).arg(v).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(params).arg(&a[5]).arg(out).arg(states).launch(config) }.expect("bayes_scan");
+    }
+
+    fn bayes_scan_backward(&self, theta: &CudaSlice<f32>, v: &CudaSlice<f32>, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, chunk: usize, params: &CudaSlice<f32>, decay_off: usize, d_out: &CudaSlice<f32>, states: &CudaSlice<f32>, scratch: &mut CudaSlice<f32>, d_theta: &mut CudaSlice<f32>, d_v: &mut CudaSlice<f32>, grads: &mut CudaSlice<f32>) {
+        assert!(hd <= 128 && (hd.is_power_of_two() || hd % 32 == 0), "bayes_scan_backward: head_dim at most 128, a power of two or a multiple of 32");
+        let a = [ld, seq_len, heads, hd, chunk, decay_off].map(|x| x as i64);
+        let config = LaunchConfig { grid_dim: ((rows / seq_len * heads) as u32, 1, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
+        unsafe { self.stream.launch_builder(self.f("bayes_scan_backward")).arg(theta).arg(v).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(params).arg(&a[5]).arg(d_out).arg(states).arg(scratch).arg(d_theta).arg(d_v).arg(grads).launch(config) }.expect("bayes_scan_backward");
+    }
+
+    fn group_member_logits(&self, x: &CudaSlice<f32>, row_off: usize, rows: usize, w: usize, params: &CudaSlice<f32>, emb_re: usize, emb_im: usize, bias: usize, groups: &CudaSlice<u32>, group: usize, vocab: usize, logits: &mut CudaSlice<f32>) {
+        let a = [row_off, rows, w].map(|x| x as i64);
+        let b = [emb_re, emb_im, bias].map(|x| x as i64);
+        let (g, v) = (group as i64, vocab as i64);
+        unsafe { self.stream.launch_builder(self.f("group_member_logits")).arg(x).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(params).arg(&b[0]).arg(&b[1]).arg(&b[2]).arg(groups).arg(&g).arg(&v).arg(logits).launch(grid(rows * group)) }.expect("group_member_logits");
+    }
+
+    fn group_member_logits_backward(&self, d_logits: &CudaSlice<f32>, x: &CudaSlice<f32>, row_off: usize, rows: usize, w: usize, params: &CudaSlice<f32>, emb_re: usize, emb_im: usize, bias: usize, groups: &CudaSlice<u32>, group: usize, vocab: usize, dx: &mut CudaSlice<f32>, grads: &mut CudaSlice<f32>) {
+        let a = [row_off, rows, w].map(|x| x as i64);
+        let b = [emb_re, emb_im, bias].map(|x| x as i64);
+        let (g, v) = (group as i64, vocab as i64);
+        unsafe { self.stream.launch_builder(self.f("group_member_dx")).arg(d_logits).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(params).arg(&b[0]).arg(&b[1]).arg(groups).arg(&g).arg(&v).arg(dx).launch(grid(rows * 2 * w)) }.expect("group_member_dx");
+        unsafe { self.stream.launch_builder(self.f("group_member_grads")).arg(d_logits).arg(x).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&b[0]).arg(&b[1]).arg(&b[2]).arg(groups).arg(&g).arg(&v).arg(grads).launch(grid(rows * group)) }.expect("group_member_grads");
     }
 
     fn rms_norm(&self, x: &CudaSlice<f32>, rows: usize, w: usize, eps: f32, params: &CudaSlice<f32>, gamma_off: usize, y: &mut CudaSlice<f32>, stats: &mut CudaSlice<f32>) {

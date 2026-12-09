@@ -40,6 +40,22 @@ pub enum WaveletMixer {
     Hybrid2,
 }
 
+/// Where the Bayes recurrence replaces the attention (`bayes_layers`). The Bayes layer: [θq | θk] = Re(h Wθ),
+/// [v | g] = h Wvg, φ = exp(iθ) (complex Fourier features), S_t = λ ⊙ S_{t-1} + φk_t ⊗ v_t (complex decay λ per
+/// feature), N_t = φq_t^H S_t, u = N ⊙ split_silu(g), y = RMSNorm(u) (complex γ, β), out = y Wo. No T x T matrix.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BayesLayers {
+    #[default]
+    None,
+    /// Attention in the even layers, Bayes recurrence in the odd ones (like the hybrid wavelet mixer).
+    Hybrid,
+    /// Attention only in layers L/2 − 1 and L − 1 (5 and 11 of 12), Bayes recurrence elsewhere.
+    TwoAttention,
+    /// No attention: Bayes recurrence in every layer.
+    NoAttention,
+}
+
 /// Base of the channel frequencies base^(-j / head_dim) of the value phase (`value_phase`).
 pub const VALUE_PHASE_BASE: f32 = 10000.0;
 
@@ -108,6 +124,14 @@ pub struct EngineConfig {
     /// w x scales, initialized 0: all gates 1 at the start).
     #[serde(default)]
     pub selective_mixer: bool,
+    /// Bayes recurrence (`BayesLayers`) in place of attention layers; excludes the wavelet mixer.
+    #[serde(default)]
+    pub bayes_layers: BayesLayers,
+    /// Factorized output: token v = (group a, member b), P(v | x) = P(a | x) · P(b | a, x) with A ≈ B ≈ sqrt(V):
+    /// group logits Re<x, G_a> + c_a, member logits Re<x, e_v> + b_v over the members of the group only (needs
+    /// `tied_head`).
+    #[serde(default)]
+    pub factorized_head: bool,
     #[serde(default)]
     pub real: bool,
     /// Tokenizer file the model was trained with (empty: the GPT-NeoX tokenizer of the project).
@@ -119,7 +143,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         // New models: full attention over the sequence, complex values, plain residuals (checkpoints without these
         // fields keep the RM behaviour, see the serde defaults).
-        Self { vocab_size: 50282, width: 256, layers: 12, heads: 4, ffn_hidden: 1024, window: 512, seq_len: 512, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, real: false, tokenizer: String::new() }
+        Self { vocab_size: 50282, width: 256, layers: 12, heads: 4, ffn_hidden: 1024, window: 512, seq_len: 512, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, bayes_layers: BayesLayers::None, factorized_head: false, real: false, tokenizer: String::new() }
     }
 }
 
@@ -147,6 +171,12 @@ impl EngineConfig {
     /// Features per position of the final hidden states (2w planar complex, w real).
     /// Whether layer `l` has an attention / a wavelet mixer.
     pub fn layer_has_attention(&self, l: usize) -> bool {
+        match self.bayes_layers {
+            BayesLayers::None => {}
+            BayesLayers::Hybrid => return l % 2 == 0,
+            BayesLayers::TwoAttention => return l + 1 == self.layers / 2 || l + 1 == self.layers,
+            BayesLayers::NoAttention => return false,
+        }
         match self.wavelet_mixer {
             WaveletMixer::Hybrid => l % 2 == 0,
             WaveletMixer::Hybrid2 => l % 3 == 2,
@@ -161,6 +191,22 @@ impl EngineConfig {
             WaveletMixer::Parallel => true,
             WaveletMixer::Hybrid2 => l % 3 != 2,
         }
+    }
+
+    /// Whether layer `l` has a Bayes recurrence (every layer without attention when `bayes_layers` is set).
+    pub fn layer_has_bayes(&self, l: usize) -> bool {
+        self.bayes_layers != BayesLayers::None && !self.layer_has_attention(l)
+    }
+
+    /// Positions per checkpoint chunk of the Bayes recurrence's backward pass.
+    pub fn bayes_chunk(&self) -> usize {
+        if self.seq_len >= 256 { 64 } else { 8 }
+    }
+
+    /// Factorized output: (groups A, members per group B), B = ceil(sqrt(V)), A = ceil(V / B).
+    pub fn output_groups(&self) -> (usize, usize) {
+        let b = (self.vocab_size as f64).sqrt().ceil() as usize;
+        (self.vocab_size.div_ceil(b), b)
     }
 
     pub fn hidden_features(&self) -> usize {
@@ -198,6 +244,12 @@ impl EngineConfig {
             "herm-wo-all-wav-hybrid2" => Some(Self { wavelet_mixer: WaveletMixer::Hybrid2, ..Self::preset("herm-wo-all").unwrap() }),
             // Round 4: the winners of round 3 together (QK norm, selective mixer, two mixers per attention).
             "herm-wo-all-wav-hybrid2-qk-sel" => Some(Self { qk_norm: true, selective_mixer: true, ..Self::preset("herm-wo-all-wav-hybrid2").unwrap() }),
+            // Round 5, the Bayes models (complex Fourier features, complex damped recurrence, Hermitian readout and
+            // normalization) against herm-wo-all-wav-hybrid: Bayes recurrence in place of the wavelet mixer; with only
+            // two attention layers and the factorized output; without attention and with the factorized output.
+            "bayes-hybrid" => Some(Self { bayes_layers: BayesLayers::Hybrid, ..Self::preset("herm-wo-all").unwrap() }),
+            "bayes-2attn" => Some(Self { bayes_layers: BayesLayers::TwoAttention, factorized_head: true, ..Self::preset("herm-wo-all").unwrap() }),
+            "bayes-noattn" => Some(Self { bayes_layers: BayesLayers::NoAttention, factorized_head: true, ..Self::preset("herm-wo-all").unwrap() }),
             // Real transformer with about the parameters of the complex model (21 M in the layers, 63 M in total).
             "real" => Some(Self { width: 384, heads: 6, ffn_hidden: 1024, complex_values: false, real: true, ..Self::default() }),
             _ => None,
@@ -264,12 +316,40 @@ pub struct LayerOffsets {
     pub qk_scale: Option<usize>,
     /// Wavelet mixer of the layer.
     pub mixer: Option<MixerOffsets>,
+    /// Bayes recurrence of the layer.
+    pub bayes: Option<BayesOffsets>,
     pub ffn_norm: NormOffsets,
     pub w1: ComplexWeight,
     /// Planar bias (re then im).
     pub b1: usize,
     pub w2: ComplexWeight,
     pub b2: usize,
+}
+
+/// Parameters of a Bayes recurrence layer.
+#[derive(Clone, Copy, Debug)]
+pub struct BayesOffsets {
+    /// w x 2w: [θq | θk] (only the real part of h Wθ is used; feature m of head h at column h hd + m).
+    pub wtheta: ComplexWeight,
+    /// w x 2w: [v | g].
+    pub wvg: ComplexWeight,
+    /// Decay per feature: logits of |λ| (w), then angles (w).
+    pub decay: usize,
+    /// RMS norm of the gated readout.
+    pub norm: NormOffsets,
+    /// Output projection, w x w.
+    pub wo: ComplexWeight,
+}
+
+/// Group table of the factorized output.
+#[derive(Clone, Copy, Debug)]
+pub struct GroupOffsets {
+    /// Group embeddings G (A x w, re and im) and group biases (A).
+    pub re: usize,
+    pub im: usize,
+    pub bias: usize,
+    pub count: usize,
+    pub size: usize,
 }
 
 /// Parameters of a wavelet mixer.
@@ -303,6 +383,8 @@ pub struct Layout {
     pub real_final_gamma: usize,
     pub head: usize,
     pub head_bias: usize,
+    /// Factorized output (with `factorized_head`).
+    pub groups: Option<GroupOffsets>,
 }
 
 impl Layout {
@@ -359,6 +441,15 @@ impl Layout {
                 let wsel = c.selective_mixer.then(|| complex(&mut add, &format!("layer{l}.mixer.wsel"), w, WAVELET_SCALES));
                 MixerOffsets { wvg, taps_re, taps_im, wo, wsel }
             });
+            assert!(c.bayes_layers == BayesLayers::None || (c.complex_values && c.standard_residual && c.wavelet_mixer == WaveletMixer::None), "bayes_layers needs complex_values, standard_residual and no wavelet mixer");
+            let bayes = c.layer_has_bayes(l).then(|| {
+                let wtheta = complex(&mut add, &format!("layer{l}.bayes.wtheta"), w, 2 * w);
+                let wvg = complex(&mut add, &format!("layer{l}.bayes.wvg"), w, 2 * w);
+                let decay = add(format!("layer{l}.bayes.decay"), vec![2, w]);
+                let norm = norm(&mut add, &format!("layer{l}.bayes.norm"));
+                let wo = complex(&mut add, &format!("layer{l}.bayes.wo"), w, w);
+                BayesOffsets { wtheta, wvg, decay, norm, wo }
+            });
             let ffn_norm = norm(&mut add, &format!("layer{l}.ffn.norm"));
             let w1 = complex(&mut add, &format!("layer{l}.ffn.w_1"), w, 2 * hf);
             let b1 = add(format!("layer{l}.ffn.b_1.re"), vec![2 * hf]);
@@ -366,12 +457,20 @@ impl Layout {
             let w2 = complex(&mut add, &format!("layer{l}.ffn.w_2"), hf, w);
             let b2 = add(format!("layer{l}.ffn.b_2.re"), vec![w]);
             add(format!("layer{l}.ffn.b_2.im"), vec![w]);
-            layers.push(LayerOffsets { attention_norm, wqkv, ctl_q, ctl_k, wo, qk_scale, mixer, ffn_norm, w1, b1, w2, b2 });
+            layers.push(LayerOffsets { attention_norm, wqkv, ctl_q, ctl_k, wo, qk_scale, mixer, bayes, ffn_norm, w1, b1, w2, b2 });
         }
         let final_norm = c.standard_residual.then(|| norm(&mut add, "final_norm"));
         let (ctl, head) = if c.tied_head { (0, 0) } else { (add("ctl".into(), vec![2 * w, w]), add("head".into(), vec![w, c.vocab_size])) };
         let head_bias = add("head_bias".into(), vec![c.vocab_size]);
-        Self { segments, total, embedding_re, embedding_im, input_norm, layers, final_norm, ctl, head, head_bias, real_layers: Vec::new(), real_final_gamma: 0 }
+        assert!(!c.factorized_head || c.tied_head, "factorized_head needs tied_head");
+        let groups = c.factorized_head.then(|| {
+            let (count, size) = c.output_groups();
+            let re = add("groups.re".into(), vec![count, w]);
+            let im = add("groups.im".into(), vec![count, w]);
+            let bias = add("groups.bias".into(), vec![count]);
+            GroupOffsets { re, im, bias, count, size }
+        });
+        Self { segments, total, embedding_re, embedding_im, input_norm, layers, final_norm, ctl, head, head_bias, real_layers: Vec::new(), real_final_gamma: 0, groups }
     }
 
     pub fn segment(&self, name: &str) -> Option<&Segment> {
@@ -495,11 +594,43 @@ pub fn initial_parameters(c: &EngineConfig, layout: &Layout, seed: u64) -> Vec<f
             // initialize_bias: Xavier with fan_in = fan_out = rows of the layer.
             xavier(weight.k, weight.k, &mut p[bias..bias + 2 * bias_len], &mut rng);
         }
+        if let Some(bo) = l.bayes {
+            for weight in [bo.wtheta, bo.wvg, bo.wo] {
+                xavier(weight.k, weight.n, &mut p[weight.re..weight.re + weight.k * weight.n], &mut rng);
+                xavier(weight.k, weight.n, &mut p[weight.im..weight.im + weight.k * weight.n], &mut rng);
+            }
+            set_norm(&mut p, bo.norm);
+            // Decay: |λ| from 0.9 to 0.999 over the features of a head (memories of ~10 to ~1000 tokens), angle
+            // 10000^(-m/hd) rad per token (as the RoPE frequencies).
+            for h in 0..c.heads {
+                for m in 0..hd {
+                    let r = 1.0 - 0.1 * 0.01f64.powf(m as f64 / (hd.max(2) - 1) as f64);
+                    p[bo.decay + h * hd + m] = (r / (1.0 - r)).ln() as f32;
+                    p[bo.decay + w + h * hd + m] = 10000f64.powf(-(m as f64) / hd as f64) as f32;
+                }
+            }
+            if c.scaled_init {
+                let factor = (1.0 / (2.0 * c.layers as f64).sqrt()) as f32;
+                p[bo.wo.re..bo.wo.re + w * w].iter_mut().for_each(|v| *v *= factor);
+                p[bo.wo.im..bo.wo.im + w * w].iter_mut().for_each(|v| *v *= factor);
+            }
+        }
         if c.scaled_init {
             let factor = (1.0 / (2.0 * c.layers as f64).sqrt()) as f32;
             for weight in l.wo.iter().chain([&l.w2]) {
                 p[weight.re..weight.re + weight.k * weight.n].iter_mut().for_each(|v| *v *= factor);
                 p[weight.im..weight.im + weight.k * weight.n].iter_mut().for_each(|v| *v *= factor);
+            }
+        }
+    }
+    if let Some(g) = layout.groups {
+        // Group embedding = mean of its members' embeddings.
+        for a in 0..g.count {
+            let members: Vec<usize> = (a * g.size..((a + 1) * g.size).min(c.vocab_size)).collect();
+            for j in 0..w {
+                for (table, emb) in [(g.re, layout.embedding_re), (g.im, layout.embedding_im)] {
+                    p[table + a * w + j] = members.iter().map(|v| p[emb + v * w + j]).sum::<f32>() / members.len() as f32;
+                }
             }
         }
     }
@@ -534,6 +665,11 @@ struct LayerActivations<B: Backend> {
     cg: B::Buf,
     /// Gate pre-activations of the selective mixer, planar rows [re | im] of `WAVELET_SCALES` (only re is used).
     sel: B::Buf,
+    /// Bayes layer: [θq | θk] planar (only re used), RMS norm of the gated readout and its stats, chunk states.
+    theta: B::Buf,
+    bnorm: B::Buf,
+    bstats: B::Buf,
+    states: B::Buf,
     u: B::Buf,
     mix_o: B::Buf,
     mid: B::Buf,
@@ -582,6 +718,11 @@ struct Workspace<B: Backend> {
     /// Selective mixer: gradient of the gate pre-activations and its contribution to dh.
     d_sel: B::Buf,
     d_sel_h: B::Buf,
+    /// Bayes backward: dθ, d(norm output), d(input h) from Wθ, recompute scratch.
+    d_theta: B::Buf,
+    d_bnorm: B::Buf,
+    d_bh: B::Buf,
+    bayes_scratch: B::Buf,
 }
 
 /// Token positions per head chunk: the logits of a chunk (`chunk x vocab`) are the largest buffer.
@@ -599,6 +740,8 @@ struct LayerBlocks<B: Backend> {
     wvg: Option<B::Buf>,
     mixer_wo: Option<B::Buf>,
     wsel: Option<B::Buf>,
+    /// Bayes layer: Wθ, Wvg, Wo.
+    bayes: Option<[B::Buf; 3]>,
 }
 
 pub struct Model<B: Backend> {
@@ -639,6 +782,7 @@ impl<B: Backend> Model<B> {
                 wvg: l.mixer.as_ref().map(|m| block(&m.wvg)),
                 mixer_wo: l.mixer.as_ref().map(|m| block(&m.wo)),
                 wsel: l.mixer.as_ref().and_then(|m| m.wsel.as_ref()).map(block),
+                bayes: l.bayes.as_ref().map(|bo| [block(&bo.wtheta), block(&bo.wvg), block(&bo.wo)]),
             })
             .collect();
         let largest = layout.layers.iter().flat_map(Self::block_weights).map(|c| 4 * c.k * c.n).max().unwrap_or(1);
@@ -656,6 +800,9 @@ impl<B: Backend> Model<B> {
         if let Some(m) = l.mixer {
             weights.extend([m.wvg, m.wo]);
             weights.extend(m.wsel);
+        }
+        if let Some(bo) = l.bayes {
+            weights.extend([bo.wtheta, bo.wvg, bo.wo]);
         }
         weights
     }
@@ -682,6 +829,11 @@ impl<B: Backend> Model<B> {
             if let (Some(wt), Some(bl)) = (l.mixer.as_ref().and_then(|m| m.wsel.as_ref()), &mut blocks.wsel) {
                 build(wt, bl);
             }
+            if let (Some(bo), Some(bl)) = (&l.bayes, &mut blocks.bayes) {
+                build(&bo.wtheta, &mut bl[0]);
+                build(&bo.wvg, &mut bl[1]);
+                build(&bo.wo, &mut bl[2]);
+            }
         }
     }
 
@@ -701,7 +853,10 @@ impl<B: Backend> Model<B> {
         let c = &self.config;
         let (w, hf, t) = (c.width, c.ffn_hidden, c.seq_len);
         let z = |len: usize| b.zeros(len.max(1));
-        let mixer = c.wavelet_mixer != WaveletMixer::None;
+        let bayes = c.bayes_layers != BayesLayers::None;
+        let mixer = c.wavelet_mixer != WaveletMixer::None || bayes;
+        let hd = c.head_dim();
+        let chunk = c.bayes_chunk();
         let layers = (0..c.layers)
             .map(|_| LayerActivations {
                 input: z(rows * 2 * w),
@@ -722,6 +877,10 @@ impl<B: Backend> Model<B> {
                 vg: z(if mixer { rows * 4 * w } else { 1 }),
                 cg: z(if mixer { rows * 4 * w } else { 1 }),
                 sel: z(if c.selective_mixer { rows * 2 * WAVELET_SCALES } else { 1 }),
+                theta: z(if bayes { rows * 4 * w } else { 1 }),
+                bnorm: z(if bayes { rows * 2 * w } else { 1 }),
+                bstats: z(if bayes { rows * 3 } else { 1 }),
+                states: z(if bayes { batch * c.heads * hd * t.div_ceil(chunk) * hd * 2 } else { 1 }),
                 u: z(if mixer { rows * 2 * w } else { 1 }),
                 mix_o: z(if mixer { rows * 2 * w } else { 1 }),
                 mid: z(rows * 2 * w),
@@ -765,6 +924,10 @@ impl<B: Backend> Model<B> {
             d_hn: z(if c.qk_norm { rows * 2 * w } else { 1 }),
             d_sel: z(if c.selective_mixer { rows * 2 * WAVELET_SCALES } else { 1 }),
             d_sel_h: z(if c.selective_mixer { rows * 2 * w } else { 1 }),
+            d_theta: z(if bayes { rows * 4 * w } else { 1 }),
+            d_bnorm: z(if bayes { rows * 2 * w } else { 1 }),
+            d_bh: z(if bayes { rows * 2 * w } else { 1 }),
+            bayes_scratch: z(if bayes { batch * c.heads * hd * chunk * hd * 2 } else { 1 }),
         }
     }
 
@@ -797,11 +960,20 @@ impl<B: Backend> Model<B> {
         if self.config.real {
             return self.real_forward_backward(inputs, targets, backward, grad_scale, counted);
         }
+        let factor_ids = self.config.factorized_head.then(|| {
+            // Target v = (group v / B, member v % B).
+            let (_, size) = self.config.output_groups();
+            let split = |f: &dyn Fn(u32) -> u32| targets.iter().map(|&v| if v == IGNORE_TARGET { IGNORE_TARGET } else { f(v) }).collect::<Vec<u32>>();
+            (self.backend.upload_ids(&split(&|v| v / size as u32)), self.backend.upload_ids(&split(&|v| v % size as u32)))
+        });
         let inputs = self.backend.upload_ids(inputs);
         let targets = self.backend.upload_ids(targets);
         let mut ws = self.workspace(batch);
         self.forward(&mut ws, &inputs);
-        let loss = self.head(&mut ws, &targets, backward, grad_scale, counted);
+        let loss = match &factor_ids {
+            Some((groups, members)) => self.factorized_head(&mut ws, groups, members, backward, grad_scale, counted),
+            None => self.head(&mut ws, &targets, backward, grad_scale, counted),
+        };
         if backward {
             self.backward(&mut ws, &inputs);
         }
@@ -873,6 +1045,24 @@ impl<B: Backend> Model<B> {
         b.add_row_vector(&mut ws.logits, 1, v, &self.params, l.head_bias);
         let mut logits = b.download(&ws.logits);
         logits.truncate(v);
+        if let Some(g) = l.groups {
+            // log P(v) = log P(a) + log P(b | a): group log-softmax plus the log-softmax within each group.
+            b.gemm(&Gemm::new(1, g.count, w, false, true).ld(2 * w, w, g.count).offsets(position * 2 * w, g.re, 0), x, &self.params, &mut ws.logits);
+            b.gemm(&Gemm::new(1, g.count, w, false, true).ld(2 * w, w, g.count).offsets(position * 2 * w + w, g.im, 0).accumulate(), x, &self.params, &mut ws.logits);
+            b.add_row_vector(&mut ws.logits, 1, g.count, &self.params, g.bias);
+            let mut group_logits = b.download(&ws.logits);
+            group_logits.truncate(g.count);
+            let log_softmax = |values: &mut [f32]| {
+                let max = values.iter().fold(f32::NEG_INFINITY, |m, x| m.max(*x)) as f64;
+                let log_sum = values.iter().map(|x| (*x as f64 - max).exp()).sum::<f64>().ln() + max;
+                values.iter_mut().for_each(|x| *x = (*x as f64 - log_sum) as f32);
+            };
+            log_softmax(&mut group_logits);
+            for (a, members) in logits.chunks_mut(g.size).enumerate() {
+                log_softmax(members);
+                members.iter_mut().for_each(|x| *x += group_logits[a]);
+            }
+        }
         self.workspace = Some(ws);
         logits
     }
@@ -988,6 +1178,18 @@ impl<B: Backend> Model<B> {
             b.gemm(&Gemm::new(rows, 2 * w, 2 * w, false, false), &a.u, mixer_wo, &mut a.mix_o);
             b.axpy(beta, &a.mix_o, &mut a.mid, rows * 2 * w);
         }
+        if let (Some(bo), Some([wtheta, wvg, bwo])) = (&lo.bayes, &blk.bayes) {
+            // [θq | θk] = Re(h Wθ), [v | g] = h Wvg; N = Bayes recurrence of v in place of v; u = N * silu(g);
+            // y = RMSNorm(u); out = y Wo.
+            b.gemm(&Gemm::new(rows, 4 * w, 2 * w, false, false), &a.h1, wtheta, &mut a.theta);
+            b.gemm(&Gemm::new(rows, 4 * w, 2 * w, false, false), &a.h1, wvg, &mut a.vg);
+            b.copy(&a.vg, 0, &mut a.cg, 0, rows * 4 * w);
+            b.bayes_scan(&a.theta, &a.vg, 4 * w, rows, t, heads, hd, c.bayes_chunk(), &self.params, bo.decay, &mut a.cg, &mut a.states);
+            b.gated(&a.cg, rows, w, &mut a.u);
+            b.layer_norm(&a.u, rows, w, NORM_EPSILON, false, &self.params, bo.norm.gamma, bo.norm.beta, &mut a.bnorm, &mut a.bstats);
+            b.gemm(&Gemm::new(rows, 2 * w, 2 * w, false, false), &a.bnorm, bwo, &mut a.mix_o);
+            b.axpy(beta, &a.mix_o, &mut a.mid, rows * 2 * w);
+        }
 
         // Feed-forward.
         b.layer_norm(&a.mid, rows, w, NORM_EPSILON, !c.rms_norm, &self.params, lo.ffn_norm.gamma, lo.ffn_norm.beta, &mut a.h2, &mut a.stats2);
@@ -1026,6 +1228,47 @@ impl<B: Backend> Model<B> {
             let x = if l.final_norm.is_some() { &ws.final_normed } else { &ws.final_x };
             b.gemm(&Gemm::new(2 * w, w, rows, true, false).offsets(0, 0, l.ctl).accumulate(), x, &ws.d_real, &mut self.grads);
             b.gemm(&Gemm::new(rows, 2 * w, w, false, true).offsets(0, l.ctl, 0), &ws.d_real, &self.params, &mut ws.dx);
+        }
+        loss / counted as f64
+    }
+
+    /// Factorized output in chunks: loss −log P(a | x) − log P(b | a, x) per counted position (group ids and member
+    /// ids of the targets); with `backward`, the gradients of the group table, the embedding and the biases, and
+    /// d(head input) in `dx`.
+    fn factorized_head(&mut self, ws: &mut Workspace<B>, groups: &B::Ids, members: &B::Ids, backward: bool, grad_scale: f32, counted: usize) -> f64 {
+        let (c, l) = (&self.config, &self.layout);
+        let (rows, w, v) = (ws.rows, c.width, c.vocab_size);
+        let g = l.groups.expect("factorized head without group table");
+        let b = &self.backend;
+        let x = if l.final_norm.is_some() { &ws.final_normed } else { &ws.final_x };
+        let mut loss = 0.0;
+        let chunk = HEAD_CHUNK.min(rows);
+        let scale = grad_scale / counted as f32;
+        for start in (0..rows).step_by(chunk) {
+            let len = chunk.min(rows - start);
+            // P(a | x): logits Re<x, G_a> + c_a over the A groups.
+            for (part, table) in [(0, g.re), (1, g.im)] {
+                let mut gm = Gemm::new(len, g.count, w, false, true).ld(2 * w, w, g.count).offsets(start * 2 * w + part * w, table, 0);
+                if part == 1 {
+                    gm = gm.accumulate();
+                }
+                b.gemm(&gm, x, &self.params, &mut ws.logits);
+            }
+            b.add_row_vector(&mut ws.logits, len, g.count, &self.params, g.bias);
+            loss += b.cross_entropy(&mut ws.logits, len, g.count, groups, start, scale);
+            if backward {
+                b.column_sums(&ws.logits, len, g.count, &mut self.grads, g.bias);
+                for (part, table) in [(0, g.re), (1, g.im)] {
+                    b.gemm(&Gemm::new(g.count, w, len, true, false).ld(g.count, 2 * w, w).offsets(0, start * 2 * w + part * w, table).accumulate(), &ws.logits, x, &mut self.grads);
+                    b.gemm(&Gemm::new(len, w, g.count, false, false).ld(g.count, w, 2 * w).offsets(0, table, start * 2 * w + part * w), &ws.logits, &self.params, &mut ws.dx);
+                }
+            }
+            // P(b | a, x): logits Re<x, e_v> + b_v over the B members of the target group.
+            b.group_member_logits(x, start, len, w, &self.params, l.embedding_re, l.embedding_im, l.head_bias, groups, g.size, v, &mut ws.logits);
+            loss += b.cross_entropy(&mut ws.logits, len, g.size, members, start, scale);
+            if backward {
+                b.group_member_logits_backward(&ws.logits, x, start, len, w, &self.params, l.embedding_re, l.embedding_im, l.head_bias, groups, g.size, v, &mut ws.dx, &mut self.grads);
+            }
         }
         loss / counted as f64
     }
@@ -1196,6 +1439,26 @@ impl<B: Backend> Model<B> {
                     b.axpy(1.0, &ws.d_sel_h, &mut ws.d_mo, rows * 2 * w);
                 }
                 if lo.wqkv.is_some() {
+                    b.axpy(1.0, &ws.d_mo, &mut ws.dtmp, rows * 2 * w);
+                } else {
+                    b.copy(&ws.d_mo, 0, &mut ws.dtmp, 0, rows * 2 * w);
+                }
+            }
+            if let (Some(bo), Some([wtheta, wvg, bwo])) = (lo.bayes, &blk.bayes) {
+                // Bayes: d(y Wo) = beta dx -> dy -> norm backward -> du -> d[N | g] -> recurrence backward -> d[v | g],
+                // dθ -> dh.
+                b.copy(&ws.dx, 0, &mut ws.d_mo, 0, rows * 2 * w);
+                b.scale(&mut ws.d_mo, rows * 2 * w, beta);
+                Self::linear_backward(b, &a.bnorm, &ws.d_mo, bwo, bo.wo, rows, &mut self.block_grad, &mut self.grads, &mut ws.d_bnorm);
+                b.layer_norm_backward(&a.u, &a.bstats, &ws.d_bnorm, rows, w, false, &self.params, bo.norm.gamma, &mut ws.d_u, &mut self.grads, bo.norm.gamma, bo.norm.beta);
+                b.gated_backward(&a.cg, &ws.d_u, rows, w, &mut ws.d_cg);
+                b.copy(&ws.d_cg, 0, &mut ws.d_vg, 0, rows * 4 * w);
+                b.fill(&mut ws.d_theta, 0, rows * 4 * w, 0.0);
+                b.bayes_scan_backward(&a.theta, &a.vg, 4 * w, rows, t, heads, hd, c.bayes_chunk(), &self.params, bo.decay, &ws.d_cg, &a.states, &mut ws.bayes_scratch, &mut ws.d_theta, &mut ws.d_vg, &mut self.grads);
+                Self::linear_backward(b, &a.h1, &ws.d_vg, wvg, bo.wvg, rows, &mut self.block_grad, &mut self.grads, &mut ws.d_mo);
+                Self::linear_backward(b, &a.h1, &ws.d_theta, wtheta, bo.wtheta, rows, &mut self.block_grad, &mut self.grads, &mut ws.d_bh);
+                b.axpy(1.0, &ws.d_bh, &mut ws.d_mo, rows * 2 * w);
+                if lo.wqkv.is_some() || lo.mixer.is_some() {
                     b.axpy(1.0, &ws.d_mo, &mut ws.dtmp, rows * 2 * w);
                 } else {
                     b.copy(&ws.d_mo, 0, &mut ws.dtmp, 0, rows * 2 * w);

@@ -70,6 +70,7 @@ pub(super) fn real_layout(c: &EngineConfig) -> Layout {
         head_bias,
         real_layers,
         real_final_gamma,
+        groups: None,
     }
 }
 
