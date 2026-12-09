@@ -9,6 +9,16 @@
 //! - buffer offsets and leading dimensions are counted in floats.
 
 /// Target id of a position that does not count in the loss (e.g. the question and context in fine-tuning).
+/// Steps between the state checkpoints of the GPU Bayes backward pass (must match BAYES_SUB in kernels.cu).
+pub const BAYES_SUB: usize = 8;
+
+/// Floats of the `scratch` buffer of `bayes_scan` / `bayes_scan_backward`: one chunk-state block (carried states and
+/// adjoints), the checkpoints every BAYES_SUB steps and the states of one sub-chunk, per (sequence, head, chunk).
+pub fn bayes_scratch_len(seqs: usize, heads: usize, hd: usize, seq_len: usize, chunk: usize) -> usize {
+    let block = seqs * heads * seq_len.div_ceil(chunk) * hd * hd * 2;
+    block * (1 + chunk.div_ceil(BAYES_SUB) + BAYES_SUB)
+}
+
 pub const IGNORE_TARGET: u32 = u32::MAX;
 
 /// Rotary position encoding: angle `position / base^(2i / head_dim)` of pair `i`, clamped to [-1, 1] in the RM model.
@@ -244,13 +254,15 @@ pub trait Backend {
     ///   λ_m = sigmoid(a_c) exp(i b_c)                                      (a = params[decay_off + c], b = params[decay_off + w + c])
     ///   S_t[m, j] = λ_m S_{t-1}[m, j] + φk_t[m] v_t[j]                     (v: re col h hd + j, im col 2w + h hd + j)
     ///   N_t[j]   = Σ_m conj(φq_t[m]) S_t[m, j]                              (written to `out`, same columns as v)
-    /// `states` keeps S at the end of every chunk of `chunk` positions for the backward pass (GPU; the CPU
-    /// recomputes); size sequences x heads x hd x ceil(seq_len / chunk) x hd x 2.
+    /// GPU: the sequence is cut into chunks of `chunk` positions that run in parallel (local scans, then the chunk
+    /// states carried over the chunks, then the contribution of the carried state); `states` keeps the state at the
+    /// start of every chunk for the backward pass (sequences x heads x ceil(seq_len / chunk) x hd x hd x 2 floats),
+    /// `scratch` holds `bayes_scratch_len` floats. The CPU computes the plain recurrence and ignores both.
     #[allow(clippy::too_many_arguments)]
-    fn bayes_scan(&self, theta: &Self::Buf, v: &Self::Buf, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, chunk: usize, params: &Self::Buf, decay_off: usize, out: &mut Self::Buf, states: &mut Self::Buf);
+    fn bayes_scan(&self, theta: &Self::Buf, v: &Self::Buf, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, chunk: usize, params: &Self::Buf, decay_off: usize, out: &mut Self::Buf, states: &mut Self::Buf, scratch: &mut Self::Buf);
     /// Backward pass of `bayes_scan` for the gradient `d_out` (columns of `out`): writes dθ (the columns of θ) into
     /// `d_theta` and dv (the v columns) into `d_v` (other columns untouched), adds the decay gradients to `grads`.
-    /// `scratch`: sequences x heads x hd x chunk x hd x 2 floats.
+    /// `scratch`: `bayes_scratch_len` floats.
     #[allow(clippy::too_many_arguments)]
     fn bayes_scan_backward(&self, theta: &Self::Buf, v: &Self::Buf, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, chunk: usize, params: &Self::Buf, decay_off: usize, d_out: &Self::Buf, states: &Self::Buf, scratch: &mut Self::Buf, d_theta: &mut Self::Buf, d_v: &mut Self::Buf, grads: &mut Self::Buf);
 

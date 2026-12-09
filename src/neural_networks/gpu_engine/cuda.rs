@@ -22,7 +22,7 @@ const KERNEL_NAMES: &[&str] = &[
     "layer_norm_backward", "rope_to_heads", "rope_from_heads", "softmax_window", "softmax_window_backward", "attention_residual", "real_part_scaled",
     "gated", "gated_backward", "leaky_residual", "leaky_residual_backward", "cross_entropy", "embed", "embed_backward", "adamw",
     "rms_norm", "rms_norm_backward", "swiglu", "swiglu_backward", "rope_rows", "wavelet_conv", "wavelet_conv_backward_input", "wavelet_conv_backward_taps",
-    "wavelet_conv_backward_gates", "head_norm", "head_norm_backward", "phase_rotate", "bayes_scan", "bayes_scan_backward",
+    "wavelet_conv_backward_gates", "head_norm", "head_norm_backward", "phase_rotate", "bayes_fwd_local", "bayes_fwd_carry", "bayes_fwd_start", "bayes_bwd_local", "bayes_bwd_carry", "bayes_bwd_chunks",
     "group_member_logits", "group_member_dx", "group_member_grads",
 ];
 
@@ -381,18 +381,28 @@ impl Backend for CudaBackend {
         unsafe { self.stream.launch_builder(self.f("phase_rotate")).arg(buf).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(&a[5]).arg(&a[6]).arg(&base).arg(&sign).launch(grid(rows * heads * hd)) }.expect("phase_rotate");
     }
 
-    fn bayes_scan(&self, theta: &CudaSlice<f32>, v: &CudaSlice<f32>, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, chunk: usize, params: &CudaSlice<f32>, decay_off: usize, out: &mut CudaSlice<f32>, states: &mut CudaSlice<f32>) {
+    fn bayes_scan(&self, theta: &CudaSlice<f32>, v: &CudaSlice<f32>, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, chunk: usize, params: &CudaSlice<f32>, decay_off: usize, out: &mut CudaSlice<f32>, states: &mut CudaSlice<f32>, scratch: &mut CudaSlice<f32>) {
         assert!(hd <= 128, "bayes_scan: head_dim at most 128");
-        let a = [ld, seq_len, heads, hd, chunk, decay_off].map(|x| x as i64);
-        let config = LaunchConfig { grid_dim: ((rows / seq_len * heads) as u32, 1, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
-        unsafe { self.stream.launch_builder(self.f("bayes_scan")).arg(theta).arg(v).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(params).arg(&a[5]).arg(out).arg(states).launch(config) }.expect("bayes_scan");
+        let n_bh = rows / seq_len * heads;
+        let blocks = LaunchConfig { grid_dim: ((n_bh * seq_len.div_ceil(chunk)) as u32, 1, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
+        let a = [ld, seq_len, heads, hd, chunk, decay_off, n_bh].map(|x| x as i64);
+        unsafe { self.stream.launch_builder(self.f("bayes_fwd_local")).arg(theta).arg(v).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(params).arg(&a[5]).arg(&mut *out).arg(&mut *scratch).launch(blocks) }.expect("bayes_fwd_local");
+        unsafe { self.stream.launch_builder(self.f("bayes_fwd_carry")).arg(&a[6]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(params).arg(&a[5]).arg(&*scratch).arg(&mut *states).launch(grid(n_bh * hd * hd)) }.expect("bayes_fwd_carry");
+        unsafe { self.stream.launch_builder(self.f("bayes_fwd_start")).arg(theta).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(params).arg(&a[5]).arg(&*states).arg(out).launch(blocks) }.expect("bayes_fwd_start");
     }
 
     fn bayes_scan_backward(&self, theta: &CudaSlice<f32>, v: &CudaSlice<f32>, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, chunk: usize, params: &CudaSlice<f32>, decay_off: usize, d_out: &CudaSlice<f32>, states: &CudaSlice<f32>, scratch: &mut CudaSlice<f32>, d_theta: &mut CudaSlice<f32>, d_v: &mut CudaSlice<f32>, grads: &mut CudaSlice<f32>) {
         assert!(hd <= 128 && (hd.is_power_of_two() || hd % 32 == 0), "bayes_scan_backward: head_dim at most 128, a power of two or a multiple of 32");
-        let a = [ld, seq_len, heads, hd, chunk, decay_off].map(|x| x as i64);
-        let config = LaunchConfig { grid_dim: ((rows / seq_len * heads) as u32, 1, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
-        unsafe { self.stream.launch_builder(self.f("bayes_scan_backward")).arg(theta).arg(v).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(params).arg(&a[5]).arg(d_out).arg(states).arg(scratch).arg(d_theta).arg(d_v).arg(grads).launch(config) }.expect("bayes_scan_backward");
+        let seqs = rows / seq_len;
+        let n_bh = seqs * heads;
+        let chunks = seq_len.div_ceil(chunk);
+        let block = n_bh * chunks * hd * hd * 2;
+        assert!(scratch.len() >= super::backend::bayes_scratch_len(seqs, heads, hd, seq_len, chunk), "bayes_scan_backward: scratch too small");
+        let blocks = LaunchConfig { grid_dim: ((n_bh * chunks) as u32, 1, 1), block_dim: (hd as u32, 1, 1), shared_mem_bytes: 0 };
+        let a = [ld, seq_len, heads, hd, chunk, decay_off, n_bh, block, block * (1 + chunk.div_ceil(super::backend::BAYES_SUB))].map(|x| x as i64);
+        unsafe { self.stream.launch_builder(self.f("bayes_bwd_local")).arg(theta).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(params).arg(&a[5]).arg(d_out).arg(&mut *scratch).launch(blocks) }.expect("bayes_bwd_local");
+        unsafe { self.stream.launch_builder(self.f("bayes_bwd_carry")).arg(&a[6]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(params).arg(&a[5]).arg(&mut *scratch).launch(grid(n_bh * hd * hd)) }.expect("bayes_bwd_carry");
+        unsafe { self.stream.launch_builder(self.f("bayes_bwd_chunks")).arg(theta).arg(v).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(params).arg(&a[5]).arg(d_out).arg(states).arg(&mut *scratch).arg(&a[7]).arg(&a[8]).arg(d_theta).arg(d_v).arg(grads).launch(blocks) }.expect("bayes_bwd_chunks");
     }
 
     fn group_member_logits(&self, x: &CudaSlice<f32>, row_off: usize, rows: usize, w: usize, params: &CudaSlice<f32>, emb_re: usize, emb_im: usize, bias: usize, groups: &CudaSlice<u32>, group: usize, vocab: usize, logits: &mut CudaSlice<f32>) {

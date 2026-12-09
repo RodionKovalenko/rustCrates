@@ -599,11 +599,20 @@ extern "C" __global__ void phase_rotate(float* buf, i64 ld, i64 re_off, i64 im_o
     }
 }
 
-// ── Bayes recurrence (complex linear attention with forgetting) ──
-// One block per (sequence, head), one thread per value channel j (blockDim = hd <= BAYES_MAX). Thread j keeps the
-// column S[:, j] of the state; the features of step t are computed once per block in shared memory (thread m: φ[m]).
+// ── Bayes recurrence (complex linear attention with forgetting), chunk-parallel ──
+// S_t[m, j] = λ_m S_{t-1}[m, j] + φk_t[m] v_t[j],  N_t[j] = Σ_m conj(φq_t[m]) S_t[m, j].
+// The sequence is cut into chunks of `chunk` positions. Forward: (1) every chunk scans from a zero state (local N,
+// end state U_c), (2) the chunk-start states S0_c are carried over the chunks (S0_{c+1} = λ^{L_c} S0_c + U_c), (3)
+// every chunk adds the contribution of its start state, conj(φq_t) λ^{τ+1} S0_c. Backward mirrors it with the adjoint
+// R_t = conj(λ) R_{t+1} + dN_t φq_t: (1) local sums D_c = Σ_τ conj(λ)^τ dN φq, (2) the adjoint G_c at the start of the
+// next chunk is carried backwards, (3) every chunk walks its steps backwards from R = G_c, recomputing its states from
+// S0_c with checkpoints every BAYES_SUB steps. Block kernels: one block per (sequence·head, chunk), one thread per
+// value channel j (blockDim = hd <= BAYES_MAX), features of a step in shared memory (thread m: feature m).
+// Chunk-state buffers are laid out [(seq·head, chunk), m, j] complex interleaved, so a warp reads consecutive j.
 
 #define BAYES_MAX 128
+#define BAYES_SUB 8
+#define BAYES_ST(bh, c, m, j) (((((bh) * chunks + (c)) * hd + (m)) * hd + (j)) * 2)
 
 // Sum over the lanes of a warp that holds n = min(blockDim, 32) threads (n a power of two or 32).
 __device__ __forceinline__ float bayes_warp_sum(float v, unsigned mask, int n) {
@@ -618,14 +627,28 @@ __device__ __forceinline__ void bayes_lambda(const float* params, i64 decay_off,
     *li = r * sinf(b);
 }
 
-extern "C" __global__ void bayes_scan(const float* theta, const float* v, i64 ld, i64 seq_len, i64 heads, i64 hd, i64 chunk, const float* params, i64 decay_off, float* out, float* states) {
+// λ^L in polar form (r^L, L·b).
+__device__ __forceinline__ void bayes_lambda_pow(const float* params, i64 decay_off, i64 w, i64 c, float len, float* pr, float* pi) {
+    float r = sigmoid_f(params[decay_off + c]), b = params[decay_off + w + c];
+    float mag = expf(len * logf(r)), ang = len * b;
+    *pr = mag * cosf(ang);
+    *pi = mag * sinf(ang);
+}
+
+__device__ __forceinline__ i64 bayes_end(i64 c, i64 chunk, i64 seq_len) {
+    i64 e = (c + 1) * chunk;
+    return e < seq_len ? e : seq_len;
+}
+
+// (1) Local scans: out = local N, ends[c] = local end state U_c.
+extern "C" __global__ void bayes_fwd_local(const float* theta, const float* v, i64 ld, i64 seq_len, i64 heads, i64 hd, i64 chunk, const float* params, i64 decay_off, float* out, float* ends) {
     __shared__ float qr_s[BAYES_MAX], qi_s[BAYES_MAX], kr_s[BAYES_MAX], ki_s[BAYES_MAX], lr_s[BAYES_MAX], li_s[BAYES_MAX];
-    i64 bh = blockIdx.x, s = bh / heads, h = bh % heads, j = threadIdx.x, w = heads * hd;
     i64 chunks = (seq_len + chunk - 1) / chunk;
+    i64 bh = blockIdx.x / chunks, c = blockIdx.x % chunks, s = bh / heads, h = bh % heads, j = threadIdx.x, w = heads * hd;
     bayes_lambda(params, decay_off, w, h * hd + j, &lr_s[j], &li_s[j]);
     float sr[BAYES_MAX], si[BAYES_MAX];
     for (i64 m = 0; m < hd; m++) { sr[m] = 0.0f; si[m] = 0.0f; }
-    for (i64 t = 0; t < seq_len; t++) {
+    for (i64 t = c * chunk, end = bayes_end(c, chunk, seq_len); t < end; t++) {
         i64 r = s * seq_len + t;
         __syncthreads();
         float tq = theta[r * ld + h * hd + j], tk = theta[r * ld + w + h * hd + j];
@@ -642,47 +665,157 @@ extern "C" __global__ void bayes_scan(const float* theta, const float* v, i64 ld
         }
         out[r * ld + h * hd + j] = nr;
         out[r * ld + 2 * w + h * hd + j] = ni;
-        if ((t + 1) % chunk == 0 || t == seq_len - 1) {
-            float* st = states + (((bh * hd + j) * chunks + t / chunk) * hd) * 2;
-            for (i64 m = 0; m < hd; m++) { st[2 * m] = sr[m]; st[2 * m + 1] = si[m]; }
+    }
+    for (i64 m = 0; m < hd; m++) { i64 o = BAYES_ST(bh, c, m, j); ends[o] = sr[m]; ends[o + 1] = si[m]; }
+}
+
+// (2) One thread per state element (seq·head, m, j): states[c] = S0_c, S0_{c+1} = λ^{L_c} S0_c + U_c.
+extern "C" __global__ void bayes_fwd_carry(i64 n_bh, i64 seq_len, i64 heads, i64 hd, i64 chunk, const float* params, i64 decay_off, const float* ends, float* states) {
+    i64 chunks = (seq_len + chunk - 1) / chunk, w = heads * hd;
+    GRID_STRIDE(idx, n_bh * hd * hd) {
+        i64 bh = idx / (hd * hd), m = (idx / hd) % hd, j = idx % hd, col = (bh % heads) * hd + m;
+        float sr = 0.0f, si = 0.0f;
+        for (i64 c = 0; c < chunks; c++) {
+            i64 o = BAYES_ST(bh, c, m, j);
+            states[o] = sr; states[o + 1] = si;
+            float pr, pi;
+            bayes_lambda_pow(params, decay_off, w, col, (float)(bayes_end(c, chunk, seq_len) - c * chunk), &pr, &pi);
+            float nr = pr * sr - pi * si + ends[o], ni = pr * si + pi * sr + ends[o + 1];
+            sr = nr; si = ni;
         }
     }
 }
 
-// Same blocks: chunks from the last to the first; within a chunk the states are recomputed from the checkpoint of the
-// previous chunk into this thread's scratch, then walked backwards with R_t = conj(λ) R_{t+1} + dN_t φq_t.
-extern "C" __global__ void bayes_scan_backward(const float* theta, const float* v, i64 ld, i64 seq_len, i64 heads, i64 hd, i64 chunk, const float* params, i64 decay_off, const float* d_out, const float* states, float* scratch, float* d_theta, float* d_v, float* grads) {
+// (3) out_t += Σ_m conj(φq_t[m]) λ_m^{τ+1} S0_c[m, j]  (chunk 0 starts from zero).
+extern "C" __global__ void bayes_fwd_start(const float* theta, i64 ld, i64 seq_len, i64 heads, i64 hd, i64 chunk, const float* params, i64 decay_off, const float* states, float* out) {
+    __shared__ float ar_s[BAYES_MAX], ai_s[BAYES_MAX];
+    i64 chunks = (seq_len + chunk - 1) / chunk;
+    i64 bh = blockIdx.x / chunks, c = blockIdx.x % chunks, s = bh / heads, h = bh % heads, j = threadIdx.x, w = heads * hd;
+    if (c == 0) return;
+    float lr, li;
+    bayes_lambda(params, decay_off, w, h * hd + j, &lr, &li);
+    float pr = lr, pi = li;
+    for (i64 t = c * chunk, end = bayes_end(c, chunk, seq_len); t < end; t++) {
+        i64 r = s * seq_len + t;
+        float tq = theta[r * ld + h * hd + j], qr = cosf(tq), qi = sinf(tq);
+        __syncthreads();
+        ar_s[j] = qr * pr + qi * pi; ai_s[j] = qr * pi - qi * pr;
+        __syncthreads();
+        float nr = 0.0f, ni = 0.0f;
+        for (i64 m = 0; m < hd; m++) {
+            i64 o = BAYES_ST(bh, c, m, j);
+            float sr = states[o], si = states[o + 1];
+            nr += ar_s[m] * sr - ai_s[m] * si;
+            ni += ar_s[m] * si + ai_s[m] * sr;
+        }
+        out[r * ld + h * hd + j] += nr;
+        out[r * ld + 2 * w + h * hd + j] += ni;
+        float npr = pr * lr - pi * li, npi = pr * li + pi * lr;
+        pr = npr; pi = npi;
+    }
+}
+
+// Backward (1): dbuf[c] = D_c = Σ_τ conj(λ_m)^τ dN_t[j] φq_t[m].
+extern "C" __global__ void bayes_bwd_local(const float* theta, i64 ld, i64 seq_len, i64 heads, i64 hd, i64 chunk, const float* params, i64 decay_off, const float* d_out, float* dbuf) {
+    __shared__ float ar_s[BAYES_MAX], ai_s[BAYES_MAX];
+    i64 chunks = (seq_len + chunk - 1) / chunk;
+    i64 bh = blockIdx.x / chunks, c = blockIdx.x % chunks, s = bh / heads, h = bh % heads, j = threadIdx.x, w = heads * hd;
+    float lr, li;
+    bayes_lambda(params, decay_off, w, h * hd + j, &lr, &li);
+    float pr = 1.0f, pi = 0.0f;
+    float dr[BAYES_MAX], di[BAYES_MAX];
+    for (i64 m = 0; m < hd; m++) { dr[m] = 0.0f; di[m] = 0.0f; }
+    for (i64 t = c * chunk, end = bayes_end(c, chunk, seq_len); t < end; t++) {
+        i64 r = s * seq_len + t;
+        float tq = theta[r * ld + h * hd + j], qr = cosf(tq), qi = sinf(tq);
+        __syncthreads();
+        ar_s[j] = qr * pr - qi * pi; ai_s[j] = qr * pi + qi * pr;
+        __syncthreads();
+        float gr = d_out[r * ld + h * hd + j], gi = d_out[r * ld + 2 * w + h * hd + j];
+        for (i64 m = 0; m < hd; m++) {
+            dr[m] += gr * ar_s[m] - gi * ai_s[m];
+            di[m] += gr * ai_s[m] + gi * ar_s[m];
+        }
+        float npr = pr * lr + pi * li, npi = pi * lr - pr * li;
+        pr = npr; pi = npi;
+    }
+    for (i64 m = 0; m < hd; m++) { i64 o = BAYES_ST(bh, c, m, j); dbuf[o] = dr[m]; dbuf[o + 1] = di[m]; }
+}
+
+// Backward (2): per state element, from the last chunk: dbuf[c] = G_c (adjoint at the start of chunk c + 1),
+// G_{c-1} = D_c + conj(λ^{L_c}) G_c.
+extern "C" __global__ void bayes_bwd_carry(i64 n_bh, i64 seq_len, i64 heads, i64 hd, i64 chunk, const float* params, i64 decay_off, float* dbuf) {
+    i64 chunks = (seq_len + chunk - 1) / chunk, w = heads * hd;
+    GRID_STRIDE(idx, n_bh * hd * hd) {
+        i64 bh = idx / (hd * hd), m = (idx / hd) % hd, j = idx % hd, col = (bh % heads) * hd + m;
+        float gr = 0.0f, gi = 0.0f;
+        for (i64 c = chunks - 1; c >= 0; c--) {
+            i64 o = BAYES_ST(bh, c, m, j);
+            float dr = dbuf[o], di = dbuf[o + 1];
+            dbuf[o] = gr; dbuf[o + 1] = gi;
+            float pr, pi;
+            bayes_lambda_pow(params, decay_off, w, col, (float)(bayes_end(c, chunk, seq_len) - c * chunk), &pr, &pi);
+            float ngr = pr * gr + pi * gi + dr, ngi = pr * gi - pi * gr + di;
+            gr = ngr; gi = ngi;
+        }
+    }
+}
+
+// Backward (3): per chunk, the steps backwards from R = G_c with the states recomputed from S0_c. scratch holds
+// G (from bayes_bwd_carry) at 0, the checkpoints at ck_off ([chunk block][sub-chunk][m][j]) and the states of the
+// current sub-chunk at sub_off ([chunk block][step][m][j]).
+extern "C" __global__ void bayes_bwd_chunks(const float* theta, const float* v, i64 ld, i64 seq_len, i64 heads, i64 hd, i64 chunk, const float* params, i64 decay_off, const float* d_out, const float* states, float* scratch, i64 ck_off, i64 sub_off, float* d_theta, float* d_v, float* grads) {
     __shared__ float qr_s[BAYES_MAX], qi_s[BAYES_MAX], kr_s[BAYES_MAX], ki_s[BAYES_MAX], lr_s[BAYES_MAX], li_s[BAYES_MAX];
     // Per-warp partial sums of dφq, dφk (re, im) per feature, summed by thread m after each step.
     __shared__ float part[4][BAYES_MAX / 32][BAYES_MAX];
-    i64 bh = blockIdx.x, s = bh / heads, h = bh % heads, j = threadIdx.x, w = heads * hd;
-    i64 chunks = (seq_len + chunk - 1) / chunk;
+    i64 chunks = (seq_len + chunk - 1) / chunk, nsub = (chunk + BAYES_SUB - 1) / BAYES_SUB;
+    i64 bh = blockIdx.x / chunks, c = blockIdx.x % chunks, s = bh / heads, h = bh % heads, j = threadIdx.x, w = heads * hd;
     int lanes = blockDim.x < 32 ? blockDim.x : 32, warp = threadIdx.x / 32, warps = (blockDim.x + 31) / 32;
     unsigned mask = lanes == 32 ? 0xffffffffu : ((1u << lanes) - 1u);
     bool lead = (threadIdx.x % 32) == 0;
     bayes_lambda(params, decay_off, w, h * hd + j, &lr_s[j], &li_s[j]);
-    float rr[BAYES_MAX], ri[BAYES_MAX], dlr[BAYES_MAX], dli[BAYES_MAX], sr[BAYES_MAX], si[BAYES_MAX];
-    for (i64 m = 0; m < hd; m++) { rr[m] = 0.0f; ri[m] = 0.0f; dlr[m] = 0.0f; dli[m] = 0.0f; }
-    float* my = scratch + (bh * hd + j) * chunk * hd * 2;
-    for (i64 c = chunks - 1; c >= 0; c--) {
-        i64 start = c * chunk, end = start + chunk < seq_len ? start + chunk : seq_len;
-        const float* init = c > 0 ? states + (((bh * hd + j) * chunks + c - 1) * hd) * 2 : 0;
-        for (i64 m = 0; m < hd; m++) { sr[m] = init ? init[2 * m] : 0.0f; si[m] = init ? init[2 * m + 1] : 0.0f; }
-        for (i64 t = start; t < end; t++) {
+    float* ck = scratch + ck_off + (bh * chunks + c) * nsub * hd * hd * 2;
+    float* sb = scratch + sub_off + (bh * chunks + c) * BAYES_SUB * hd * hd * 2;
+#define BAYES_AT(base, k, m) ((base) + (((k) * hd + (m)) * hd + j) * 2)
+    i64 start = c * chunk, end = bayes_end(c, chunk, seq_len);
+    float sr[BAYES_MAX], si[BAYES_MAX];
+    for (i64 m = 0; m < hd; m++) { i64 o = BAYES_ST(bh, c, m, j); sr[m] = states[o]; si[m] = states[o + 1]; }
+    // Checkpoint the state before every sub-chunk.
+    for (i64 t = start; t < end; t++) {
+        if ((t - start) % BAYES_SUB == 0)
+            for (i64 m = 0; m < hd; m++) { float* p = BAYES_AT(ck, (t - start) / BAYES_SUB, m); p[0] = sr[m]; p[1] = si[m]; }
+        i64 r = s * seq_len + t;
+        __syncthreads();
+        float tk = theta[r * ld + w + h * hd + j];
+        kr_s[j] = cosf(tk); ki_s[j] = sinf(tk);
+        __syncthreads();
+        float vr = v[r * ld + h * hd + j], vi = v[r * ld + 2 * w + h * hd + j];
+        for (i64 m = 0; m < hd; m++) {
+            float a = lr_s[m] * sr[m] - li_s[m] * si[m] + kr_s[m] * vr - ki_s[m] * vi;
+            float b = lr_s[m] * si[m] + li_s[m] * sr[m] + kr_s[m] * vi + ki_s[m] * vr;
+            sr[m] = a; si[m] = b;
+        }
+    }
+    float rr[BAYES_MAX], ri[BAYES_MAX], dlr[BAYES_MAX], dli[BAYES_MAX];
+    for (i64 m = 0; m < hd; m++) { i64 o = BAYES_ST(bh, c, m, j); rr[m] = scratch[o]; ri[m] = scratch[o + 1]; dlr[m] = 0.0f; dli[m] = 0.0f; }
+    for (i64 k = (end - start - 1) / BAYES_SUB; k >= 0; k--) {
+        i64 t0 = start + k * BAYES_SUB, t1 = t0 + BAYES_SUB < end ? t0 + BAYES_SUB : end;
+        for (i64 m = 0; m < hd; m++) { const float* p = BAYES_AT(ck, k, m); sr[m] = p[0]; si[m] = p[1]; }
+        for (i64 t = t0; t < t1; t++) {
             i64 r = s * seq_len + t;
             __syncthreads();
             float tk = theta[r * ld + w + h * hd + j];
             kr_s[j] = cosf(tk); ki_s[j] = sinf(tk);
             __syncthreads();
             float vr = v[r * ld + h * hd + j], vi = v[r * ld + 2 * w + h * hd + j];
-            float* cur = my + (t - start) * hd * 2;
             for (i64 m = 0; m < hd; m++) {
                 float a = lr_s[m] * sr[m] - li_s[m] * si[m] + kr_s[m] * vr - ki_s[m] * vi;
                 float b = lr_s[m] * si[m] + li_s[m] * sr[m] + kr_s[m] * vi + ki_s[m] * vr;
-                sr[m] = a; si[m] = b; cur[2 * m] = a; cur[2 * m + 1] = b;
+                sr[m] = a; si[m] = b;
+                float* p = BAYES_AT(sb, t - t0, m); p[0] = a; p[1] = b;
             }
         }
-        for (i64 t = end - 1; t >= start; t--) {
+        for (i64 t = t1 - 1; t >= t0; t--) {
             i64 r = s * seq_len + t;
             __syncthreads();
             float tq = theta[r * ld + h * hd + j], tk = theta[r * ld + w + h * hd + j];
@@ -690,14 +823,14 @@ extern "C" __global__ void bayes_scan_backward(const float* theta, const float* 
             __syncthreads();
             float gr = d_out[r * ld + h * hd + j], gi = d_out[r * ld + 2 * w + h * hd + j];
             float vr = v[r * ld + h * hd + j], vi = v[r * ld + 2 * w + h * hd + j];
-            const float* cur = my + (t - start) * hd * 2;
-            const float* prev = t > start ? my + (t - start - 1) * hd * 2 : init;
             float dvr = 0.0f, dvi = 0.0f;
             for (i64 m = 0; m < hd; m++) {
                 float nr = lr_s[m] * rr[m] + li_s[m] * ri[m] + gr * qr_s[m] - gi * qi_s[m];
                 float ni = lr_s[m] * ri[m] - li_s[m] * rr[m] + gr * qi_s[m] + gi * qr_s[m];
                 rr[m] = nr; ri[m] = ni;
-                float csr = cur[2 * m], csi = cur[2 * m + 1];
+                const float* cur = BAYES_AT(sb, t - t0, m);
+                const float* prev = t > t0 ? BAYES_AT(sb, t - t0 - 1, m) : BAYES_AT(ck, k, m);
+                float csr = cur[0], csi = cur[1], pr = prev[0], pi = prev[1];
                 float a0 = bayes_warp_sum(gr * csr + gi * csi, mask, lanes);
                 float a1 = bayes_warp_sum(gr * csi - gi * csr, mask, lanes);
                 float a2 = bayes_warp_sum(nr * vr + ni * vi, mask, lanes);
@@ -705,28 +838,33 @@ extern "C" __global__ void bayes_scan_backward(const float* theta, const float* 
                 if (lead) { part[0][warp][m] = a0; part[1][warp][m] = a1; part[2][warp][m] = a2; part[3][warp][m] = a3; }
                 dvr += nr * kr_s[m] + ni * ki_s[m];
                 dvi += ni * kr_s[m] - nr * ki_s[m];
-                if (prev) {
-                    float pr = prev[2 * m], pi = prev[2 * m + 1];
-                    dlr[m] += nr * pr + ni * pi;
-                    dli[m] += ni * pr - nr * pi;
-                }
+                dlr[m] += nr * pr + ni * pi;
+                dli[m] += ni * pr - nr * pi;
             }
             d_v[r * ld + h * hd + j] = dvr;
             d_v[r * ld + 2 * w + h * hd + j] = dvi;
             __syncthreads();
             float dqr = 0.0f, dqi = 0.0f, dkr = 0.0f, dki = 0.0f;
-            for (int k = 0; k < warps; k++) { dqr += part[0][k][j]; dqi += part[1][k][j]; dkr += part[2][k][j]; dki += part[3][k][j]; }
+            for (int q = 0; q < warps; q++) { dqr += part[0][q][j]; dqi += part[1][q][j]; dkr += part[2][q][j]; dki += part[3][q][j]; }
             d_theta[r * ld + h * hd + j] = -dqr * qi_s[j] + dqi * qr_s[j];
             d_theta[r * ld + w + h * hd + j] = -dkr * ki_s[j] + dki * kr_s[j];
         }
     }
+#undef BAYES_AT
+    // dλ summed over j inside the block, one atomic per feature and block.
+    __syncthreads();
     for (i64 m = 0; m < hd; m++) {
-        i64 c = h * hd + m;
-        float rd = sigmoid_f(params[decay_off + c]), b = params[decay_off + w + c];
-        float er = cosf(b), ei = sinf(b);
-        atomicAdd(grads + decay_off + c, rd * (1.0f - rd) * (dlr[m] * er + dli[m] * ei));
-        atomicAdd(grads + decay_off + w + c, rd * (-dlr[m] * ei + dli[m] * er));
+        float a0 = bayes_warp_sum(dlr[m], mask, lanes), a1 = bayes_warp_sum(dli[m], mask, lanes);
+        if (lead) { part[0][warp][m] = a0; part[1][warp][m] = a1; }
     }
+    __syncthreads();
+    float glr = 0.0f, gli = 0.0f;
+    for (int q = 0; q < warps; q++) { glr += part[0][q][j]; gli += part[1][q][j]; }
+    i64 col = h * hd + j;
+    float rd = sigmoid_f(params[decay_off + col]), b = params[decay_off + w + col];
+    float er = cosf(b), ei = sinf(b);
+    atomicAdd(grads + decay_off + col, rd * (1.0f - rd) * (glr * er + gli * ei));
+    atomicAdd(grads + decay_off + w + col, rd * (-glr * ei + gli * er));
 }
 
 // ── Factorized output: logits of the members of each row's group ──

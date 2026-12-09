@@ -14,7 +14,7 @@ use rand::{Rng, RngExt, SeedableRng};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::backend::{Backend, Gemm, Rope, IGNORE_TARGET};
+use super::backend::{bayes_scratch_len, Backend, Gemm, Rope, IGNORE_TARGET};
 use crate::neural_networks::network_layers::wavelet_network::decompose_in_wavelet_2d_levels;
 
 pub mod real;
@@ -198,9 +198,9 @@ impl EngineConfig {
         self.bayes_layers != BayesLayers::None && !self.layer_has_attention(l)
     }
 
-    /// Positions per checkpoint chunk of the Bayes recurrence's backward pass.
+    /// Positions per chunk of the Bayes recurrence (the chunks run in parallel on the GPU).
     pub fn bayes_chunk(&self) -> usize {
-        if self.seq_len >= 256 { 64 } else { 8 }
+        if self.seq_len >= 256 { 64 } else { 16 }
     }
 
     /// Factorized output: (groups A, members per group B), B = ceil(sqrt(V)), A = ceil(V / B).
@@ -927,7 +927,7 @@ impl<B: Backend> Model<B> {
             d_theta: z(if bayes { rows * 4 * w } else { 1 }),
             d_bnorm: z(if bayes { rows * 2 * w } else { 1 }),
             d_bh: z(if bayes { rows * 2 * w } else { 1 }),
-            bayes_scratch: z(if bayes { batch * c.heads * hd * chunk * hd * 2 } else { 1 }),
+            bayes_scratch: z(if bayes { bayes_scratch_len(batch, c.heads, hd, t, chunk) } else { 1 }),
         }
     }
 
@@ -1184,7 +1184,7 @@ impl<B: Backend> Model<B> {
             b.gemm(&Gemm::new(rows, 4 * w, 2 * w, false, false), &a.h1, wtheta, &mut a.theta);
             b.gemm(&Gemm::new(rows, 4 * w, 2 * w, false, false), &a.h1, wvg, &mut a.vg);
             b.copy(&a.vg, 0, &mut a.cg, 0, rows * 4 * w);
-            b.bayes_scan(&a.theta, &a.vg, 4 * w, rows, t, heads, hd, c.bayes_chunk(), &self.params, bo.decay, &mut a.cg, &mut a.states);
+            b.bayes_scan(&a.theta, &a.vg, 4 * w, rows, t, heads, hd, c.bayes_chunk(), &self.params, bo.decay, &mut a.cg, &mut a.states, &mut ws.bayes_scratch);
             b.gated(&a.cg, rows, w, &mut a.u);
             b.layer_norm(&a.u, rows, w, NORM_EPSILON, false, &self.params, bo.norm.gamma, bo.norm.beta, &mut a.bnorm, &mut a.bstats);
             b.gemm(&Gemm::new(rows, 2 * w, 2 * w, false, false), &a.bnorm, bwo, &mut a.mix_o);

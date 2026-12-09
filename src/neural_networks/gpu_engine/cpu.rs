@@ -575,7 +575,7 @@ impl Backend for CpuBackend {
         });
     }
 
-    fn bayes_scan(&self, theta: &Vec<f32>, v: &Vec<f32>, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, _chunk: usize, params: &Vec<f32>, decay_off: usize, out: &mut Vec<f32>, _states: &mut Vec<f32>) {
+    fn bayes_scan(&self, theta: &Vec<f32>, v: &Vec<f32>, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, _chunk: usize, params: &Vec<f32>, decay_off: usize, out: &mut Vec<f32>, _states: &mut Vec<f32>, _scratch: &mut Vec<f32>) {
         let w = heads * hd;
         let results: Vec<(usize, usize, Vec<(f32, f32)>)> = (0..rows / seq_len * heads)
             .into_par_iter()

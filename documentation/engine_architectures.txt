@@ -249,6 +249,7 @@ Runde 5 (09.12.2026), Bayes-Modelle (Abschnitt 11), LR 6e-4, Trainingszeit bis 2
     nur halb so schnell (6.050 statt 11.450 Tokens/s): der Rekurrenz-Kernel läuft Schritt für Schritt über die
     512 Positionen mit wenig Parallelität. Wegen des Zeitlimits nur 5831 von 9000 Schritten (die Lernrate war
     noch nicht abgefallen); der Endwert 3,037 ist daher nicht direkt mit 2,845 vergleichbar.
+    Danach Kernel abschnittsweise parallel gemacht (Abschnitt 11b); Wiederholung mit vollen 9000 Schritten folgt.
 
 Runde 4 (05.12.2026), alle mit LR 6e-4, Trainingszeit bis 2,2 h:
   Architektur                 Schritt 1500   3000   4500   6000   7500   9000   Tokens/s
@@ -618,8 +619,19 @@ Das beste Modell herm-wo-all-wav-hybrid bleibt unverändert; die drei neuen Pres
   - Aufwand O(T · hd²) pro Head statt O(T²); keine Matrix der Größe T x T, Zustand fester Größe.
   - Parameter pro Bayes-Schicht ≈ 0,66 M (Attention-Schicht 0,52 M, Wavelet-Mischer 0,42 M).
   - Rückwärts (von Hand): R_t = conj(λ) R_{t+1} + dN_t φq_t; dφq = conj(dN) S_t, dφk = R conj(v), dv = R conj(φk),
-    dλ = R conj(S_{t−1}); dθ = Re(conj(dφ) · i·φ). GPU: ein Block pro (Sequenz, Head), ein Thread pro Wertkanal;
-    Zustände am Ende jedes Abschnitts (64 Positionen) gespeichert und in der Rückwärtsrichtung neu berechnet.
+    dλ = R conj(S_{t−1}); dθ = Re(conj(dφ) · i·φ).
+  - GPU, abschnittsweise parallel (seit 09.12.2026; vorher lief ein Block Schritt für Schritt über alle 512
+    Positionen, nur Sequenzen x Heads Blöcke, daher halb so schnell). Die Sequenz wird in Abschnitte von 64
+    Positionen geteilt (16 bei kurzen Sequenzen), die gleichzeitig laufen; das Ergebnis ist exakt dasselbe:
+      vorwärts  (1) jeder Abschnitt rechnet von Zustand 0 aus: lokale N und Endzustand U_c
+                (2) Übertrag über die Abschnitte, je Zustandselement: S0_{c+1} = λ^{L} · S0_c + U_c
+                (3) jeder Abschnitt addiert den Anteil seines Startzustands: N_t += conj(φq_t) · λ^{τ+1} · S0_c
+      rückwärts (1) D_c = Σ_τ conj(λ)^τ dN_t φq_t je Abschnitt
+                (2) Übertrag von hinten: G_{c−1} = D_c + conj(λ^{L}) · G_c (Adjungierte am Abschnittsende)
+                (3) jeder Abschnitt läuft rückwärts ab R = G_c; seine Zustände werden aus S0_c neu berechnet,
+                    mit Zwischenständen alle 8 Schritte (Speicher statt T·hd² pro Head nur T·hd²/8)
+    Schritte (2) sind kurze Schleifen über die 8 Abschnitte, (1) und (3) haben 8-mal so viele Blöcke wie vorher.
+    Die CPU rechnet weiter die einfache Rekurrenz; der GPU-Selbsttest (engine-gpu-check) vergleicht beide.
 
 11c. Faktorisierte Ausgabe (factorized_head; Kettenregel der Wahrscheinlichkeit)
 
