@@ -244,6 +244,7 @@ Runde 5 (09.12.2026), Bayes-Modelle (Abschnitt 11), LR 6e-4, Trainingszeit bis 2
   herm-wo-all-wav-hybrid    3,82   3,33   3,12   3,01   2,845 (9000)         11.450
   bayes-hybrid              3,86   3,38   3,16   3,06   3,037 (5831, Zeit)    6.050
   bayes-2attn               3,97   3,57    –      –    3,535 (3223, Zeit)    3.350
+  bayes-noattn              4,06   3,61    –      –    3,596 (3076, Zeit)    3.200
 
   - bayes-hybrid (Bayes-Schicht statt Wavelet-Mischer, sonst gleich): GPU-Selbsttest bestanden (Gradienten bis
     1,4e-6 gleich), lernt stabil (Gradientennorm 0,60), bei gleicher Schrittzahl aber 0,04–0,05 schlechter und
@@ -256,6 +257,13 @@ Runde 5 (09.12.2026), Bayes-Modelle (Abschnitt 11), LR 6e-4, Trainingszeit bis 2
     bei 3000 +0,24 gegenüber dem besten Modell, und die Lücke wächst. Mit dem alten Schritt-für-Schritt-Kernel nur
     3.350 Tokens/s, daher nur 3223 Schritte. Die beiden Änderungen (weniger Attention, faktorisierte Ausgabe)
     sind in diesem Lauf nicht getrennt; bayes-noattn zeigt, wie viel ohne jede Attention verloren geht.
+  - bayes-noattn (12 Bayes-Schichten, keine Attention, faktorisierte Ausgabe): GPU-Selbsttest bestanden (1,3e-6).
+    Nochmals etwas schlechter als bayes-2attn (+0,09 bei 1500, +0,04 bei 3000), gegenüber dem besten Modell
+    +0,24 bzw. +0,28. Zwei Attention-Schichten bringen also etwas, ersetzen aber die sechs nicht.
+  Zwischenfazit Runde 5 (Vergleich bei gleicher Schrittzahl = gleich vielen Tokens): je weniger Attention, desto
+  schlechter. Die Bayes-Schicht taugt nicht als Ersatz für Attention, nur (knapp schlechter) als Ersatz für den
+  Wavelet-Mischer. Ob die faktorisierte Ausgabe selbst kostet, ist noch offen (nur zusammen mit weniger
+  Attention getestet).
 
 Runde 4 (05.12.2026), alle mit LR 6e-4, Trainingszeit bis 2,2 h:
   Architektur                 Schritt 1500   3000   4500   6000   7500   9000   Tokens/s
