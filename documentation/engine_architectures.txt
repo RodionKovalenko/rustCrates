@@ -239,6 +239,21 @@ Erkenntnisse:
     trotz +5,7 M Parametern, und 28 % langsamer. Attention und Mischer abwechselnd ist die bessere Aufteilung.
   - Abstand zum reellen Modell noch 0,11 (herm-wo-all-wav-hybrid 3,025 gegenüber real 2,920).
 
+Runde 7 (09./10.12.2026), Hedgehog durch Destillation (Abschnitt 12b), Lehrer = herm-wo-all-wav-hybrid neu trainiert:
+  Lehrer (Wiederholung des besten Modells, LR 6e-4, 9000 Schritte): 2,8455 (Original 2,8451) – reproduzierbar.
+  Phase 1, Destillation (nur φ, 1500 Schritte, LR 1e-3, f16): KL pro Attention-Zeile 0,764 (500) → 0,609 (1000)
+    → 0,594 (1500); 22.500 Tokens/s (nur Vorwärtspass). GPU-Selbsttest der Destillation bestanden (1,0e-6).
+  Direkt nach der Destillation (Softmax durch Hedgehog ersetzt, sonst Lehrer-Gewichte): Validierung 3,268.
+  Phase 2, Nachtraining (alle Parameter, 2000 Schritte, LR 2e-4, Daten nach denen des Lehrers):
+    Schritt 0 3,268 | 500 3,080 | 1000 3,045 | 1500 2,995 | 2000 2,969; 9.350 Tokens/s.
+  Vergleich: Lehrer 2,845 | Hedgehog von Grund auf (9000 Schritte) 3,009 | destilliert + 2000 Schritte 2,969.
+  - Destillation + 2000 Schritte (16 M Tokens) ist besser als Hedgehog von Grund auf nach 9000 Schritten, aber
+    noch +0,12 vom Lehrer.
+  - Fehler in Phase 1 gefunden: die Loss-Skalierung fiel von 16384 auf 1 (übersprungene Schritte), weil
+    d_a = −p / (a + 1e−6) bis ~1e6 wird und skaliert in den f16-GEMMs überläuft; bei Skalierung 1 gehen die
+    kleinen Gradienten (Norm 0,01) in f16 unter. Die KL stagnierte daher vermutlich zu früh bei 0,59.
+    Abhilfe: Phase 1 in f32 (nur Vorwärtspass, daher günstig); Wiederholung läuft.
+
 Runde 6 (09.12.2026), gelernte Ähnlichkeit statt Softmax (Hedgehog, Abschnitt 12b), LR 6e-4:
   Architektur                 Schritt 1000   1500   3000   4500   6000   7500   9000   Tokens/s
   herm-wo-all-wav-hybrid           4,12   3,82   3,33   3,12   2,98   2,89   2,845   11.450
