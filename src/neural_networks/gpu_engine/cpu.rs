@@ -613,7 +613,11 @@ impl Backend for CpuBackend {
         }
     }
 
-    fn bayes_scan_backward(&self, theta: &Vec<f32>, v: &Vec<f32>, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, _chunk: usize, params: &Vec<f32>, decay_off: usize, d_out: &Vec<f32>, _states: &Vec<f32>, _scratch: &mut Vec<f32>, d_theta: &mut Vec<f32>, d_v: &mut Vec<f32>, grads: &mut Vec<f32>) {
+    fn bayes_scan_backward(&self, theta: &Vec<f32>, v: &Vec<f32>, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, chunk: usize, params: &Vec<f32>, decay_off: usize, d_out: &Vec<f32>, states: &Vec<f32>, scratch: &mut Vec<f32>, d_theta: &mut Vec<f32>, d_v: &mut Vec<f32>, grads: &mut Vec<f32>) {
+        // Buffers sized as the GPU needs them (unused here), so that a wrong size shows up in the CPU tests.
+        let seqs = rows / seq_len;
+        assert!(scratch.len() >= super::backend::bayes_scratch_len(seqs, heads, hd, seq_len, chunk), "bayes_scan_backward: scratch too small");
+        assert!(states.len() >= seqs * heads * seq_len.div_ceil(chunk) * hd * hd * 2, "bayes_scan_backward: states too small");
         let w = heads * hd;
         // Per sequence and head: dθq, dθk (seq_len x hd each), dv (seq_len x hd complex), dλ (hd complex).
         type Out = (usize, usize, Vec<f32>, Vec<f32>, Vec<(f32, f32)>, Vec<(f64, f64)>);

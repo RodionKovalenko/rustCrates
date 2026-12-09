@@ -1002,3 +1002,15 @@ fn print_preset_parameter_counts() {
         println!("PRESET {name}: {:.1} M total, {:.1} M in the layers", total as f64 / 1e6, layers as f64 / 1e6);
     }
 }
+
+/// The small models of `engine-gpu-check` run on the CPU with the workspace sized for the GPU kernels.
+#[cfg(feature = "gpu-engine")]
+#[test]
+fn gpu_check_models_have_workspaces_of_the_gpu_size() {
+    for arch in ["bayes-hybrid", "bayes-2attn", "bayes-noattn"] {
+        let c = super::check::small_config(&EngineConfig::preset(arch).unwrap());
+        let mut m = Model::new(CpuBackend, c.clone(), 3);
+        let ids: Vec<u32> = (0..3 * (c.seq_len + 1)).map(|i| (i * 7 % c.vocab_size) as u32).collect();
+        assert!(m.forward_backward(&ids, true, 1.0).is_finite(), "{arch}");
+    }
+}

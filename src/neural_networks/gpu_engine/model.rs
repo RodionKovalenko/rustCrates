@@ -856,7 +856,7 @@ impl<B: Backend> Model<B> {
         let bayes = c.bayes_layers != BayesLayers::None;
         let mixer = c.wavelet_mixer != WaveletMixer::None || bayes;
         let hd = c.head_dim();
-        let chunk = c.bayes_chunk();
+        let bayes_chunk = c.bayes_chunk();
         let layers = (0..c.layers)
             .map(|_| LayerActivations {
                 input: z(rows * 2 * w),
@@ -880,7 +880,7 @@ impl<B: Backend> Model<B> {
                 theta: z(if bayes { rows * 4 * w } else { 1 }),
                 bnorm: z(if bayes { rows * 2 * w } else { 1 }),
                 bstats: z(if bayes { rows * 3 } else { 1 }),
-                states: z(if bayes { batch * c.heads * hd * t.div_ceil(chunk) * hd * 2 } else { 1 }),
+                states: z(if bayes { batch * c.heads * hd * t.div_ceil(bayes_chunk) * hd * 2 } else { 1 }),
                 u: z(if mixer { rows * 2 * w } else { 1 }),
                 mix_o: z(if mixer { rows * 2 * w } else { 1 }),
                 mid: z(rows * 2 * w),
@@ -927,7 +927,7 @@ impl<B: Backend> Model<B> {
             d_theta: z(if bayes { rows * 4 * w } else { 1 }),
             d_bnorm: z(if bayes { rows * 2 * w } else { 1 }),
             d_bh: z(if bayes { rows * 2 * w } else { 1 }),
-            bayes_scratch: z(if bayes { bayes_scratch_len(batch, c.heads, hd, t, chunk) } else { 1 }),
+            bayes_scratch: z(if bayes { bayes_scratch_len(batch, c.heads, hd, t, bayes_chunk) } else { 1 }),
         }
     }
 
