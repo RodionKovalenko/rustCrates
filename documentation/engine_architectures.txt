@@ -699,6 +699,18 @@ Reihenfolge (Absprache): erst einen Ersatz für Attention finden, dann die Torus
     (arXiv 2406.06484). Grenze: ganz ohne Attention bleibt beim exakten Wiederfinden eine Lücke
     (arXiv 2507.06457: bestes Verhältnis linear : Attention 3:1 bis 6:1).
 
+  Umgesetzt (09.12.2026): Preset herm-wo-all-wav-hybrid-hh = bestes Modell, in allen 6 Attention-Schichten
+  Softmax ersetzt durch die gelernte Ähnlichkeit (Schalter hedgehog):
+      u = [Re | Im](x · W_h)       x = [Re q | Im q] eines Heads nach RoPE, W_h komplex hd x hd (getrennt für q und k,
+                                   Start: Einheitsmatrix), als Blockmatrix [[Wr, Wi], [−Wi, Wr]] in einer GEMM
+      φ(x) = [softmax(u) | softmax(−u)]     4·hd positive Merkmale
+      a_ij = φ(q_i)·φ(k_j) / (Σ_{j ≤ i} φ(q_i)·φ(k_j) + 1e−6)   über das kausale Fenster
+      out_i = Σ_j a_ij v_j (komplexe Werte), dann Wo wie bisher
+  Zusätzliche Parameter: 2 · 4 Heads · 64² komplex ≈ 65.000 pro Schicht. Training zunächst in der parallelen Form
+  (T x T-Tabelle aus GEMMs, gleiche Rechenweise wie Attention); die Summe Σ_j φ(k_j) v_jᵀ lässt sich genauso als
+  fortlaufender Zustand rechnen (linear in der Kontextlänge) – diese Form kommt, wenn die Qualität reicht.
+  Rückwärts von Hand (Normierung, Softmax beider Hälften, Blockmatrix), geprüft mit finiten Differenzen.
+
 12c. Torus-Ausgabe (vom Nutzer gewünscht, Bau nach 12b)
   - Jedes Token v bekommt 3 Koordinaten (k1, k2, k3), je eine von 37 Stellungen auf einem Kreis (37³ = 50.653
     ≥ 50.282). Drei kleine Ausgabeschichten liefern je eine komplexe Zahl z_d.

@@ -9,6 +9,9 @@
 //! - buffer offsets and leading dimensions are counted in floats.
 
 /// Target id of a position that does not count in the loss (e.g. the question and context in fine-tuning).
+/// Added to the row sums of the Hedgehog attention weights before normalizing.
+pub const HEDGEHOG_EPS: f32 = 1e-6;
+
 /// Steps between the state checkpoints of the GPU Bayes backward pass (must match BAYES_SUB in kernels.cu).
 pub const BAYES_SUB: usize = 8;
 
@@ -175,6 +178,16 @@ pub trait Backend {
     /// Backward pass: turns `dp` (gradient of the weights P) into the gradient of the scores,
     /// `ds = P * (dp - rowsum(P * dp))`, in place.
     fn softmax_window_backward(&self, p: &Self::Buf, dp: &mut Self::Buf, groups: usize, t: usize);
+    /// Hedgehog weights: per row i of the `groups` t x t blocks of nonnegative scores A, A_ij / (Σ_j A_ij + eps)
+    /// over the causal window (j in [i - window, i]), 0 elsewhere; `sums` (groups x t) receives Σ_j A_ij + eps.
+    fn normalize_window(&self, s: &mut Self::Buf, groups: usize, t: usize, window: usize, eps: f32, sums: &mut Self::Buf);
+    /// Backward pass of `normalize_window` in place: dA_ij = (dp_ij - Σ_k dp_ik p_ik) / sum_i inside the window.
+    fn normalize_window_backward(&self, p: &Self::Buf, sums: &Self::Buf, dp: &mut Self::Buf, groups: usize, t: usize, window: usize);
+    /// Hedgehog feature map: for every row and head, u = `u`[row, h·2hd .. (h+1)·2hd] (rows of heads·2hd floats),
+    /// `phi`[row, h·4hd ..] = [softmax(u) | softmax(-u)] (rows of heads·4hd floats).
+    fn hedgehog_features(&self, u: &Self::Buf, rows: usize, heads: usize, hd: usize, phi: &mut Self::Buf);
+    /// Backward pass of `hedgehog_features`: writes `d_u` from `phi` and its gradient `d_phi`.
+    fn hedgehog_features_backward(&self, phi: &Self::Buf, d_phi: &Self::Buf, rows: usize, heads: usize, hd: usize, d_u: &mut Self::Buf);
 
     /// Attention residual: `y = x`, `y_re += beta * att` (att is real, `rows x w`; the imaginary part passes).
     fn attention_residual(&self, x: &Self::Buf, att: &Self::Buf, rows: usize, w: usize, beta: f32, y: &mut Self::Buf);

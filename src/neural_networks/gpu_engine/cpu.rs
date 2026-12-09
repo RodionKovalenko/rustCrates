@@ -340,6 +340,63 @@ impl Backend for CpuBackend {
         });
     }
 
+    fn normalize_window(&self, s: &mut Vec<f32>, groups: usize, t: usize, window: usize, eps: f32, sums: &mut Vec<f32>) {
+        s[..groups * t * t].par_chunks_mut(t).zip(sums[..groups * t].par_iter_mut()).enumerate().for_each(|(row, (values, sum_out))| {
+            let i = row % t;
+            let first = i.saturating_sub(window);
+            let mut sum = eps;
+            for (j, v) in values.iter_mut().enumerate() {
+                if j < first || j > i {
+                    *v = 0.0;
+                }
+                sum += *v;
+            }
+            values.iter_mut().for_each(|v| *v /= sum);
+            *sum_out = sum;
+        });
+    }
+
+    fn normalize_window_backward(&self, p: &Vec<f32>, sums: &Vec<f32>, dp: &mut Vec<f32>, groups: usize, t: usize, window: usize) {
+        dp[..groups * t * t].par_chunks_mut(t).enumerate().for_each(|(row, d)| {
+            let (i, pr) = (row % t, &p[row * t..(row + 1) * t]);
+            let first = i.saturating_sub(window);
+            let dot: f32 = pr.iter().zip(d.iter()).map(|(p, d)| p * d).sum();
+            for (j, dj) in d.iter_mut().enumerate() {
+                *dj = if j >= first && j <= i { (*dj - dot) / sums[row] } else { 0.0 };
+            }
+        });
+    }
+
+    fn hedgehog_features(&self, u: &Vec<f32>, rows: usize, heads: usize, hd: usize, phi: &mut Vec<f32>) {
+        let n = 2 * hd;
+        phi[..rows * heads * 2 * n].par_chunks_mut(2 * n).enumerate().for_each(|(rh, out)| {
+            let x = &u[rh * n..(rh + 1) * n];
+            for (sign, half) in [(1.0f32, 0), (-1.0f32, n)] {
+                let max = x.iter().fold(f32::NEG_INFINITY, |m, v| m.max(sign * v));
+                let mut sum = 0.0f32;
+                for (o, v) in out[half..half + n].iter_mut().zip(x) {
+                    *o = (sign * v - max).exp();
+                    sum += *o;
+                }
+                out[half..half + n].iter_mut().for_each(|o| *o /= sum);
+            }
+        });
+    }
+
+    fn hedgehog_features_backward(&self, phi: &Vec<f32>, d_phi: &Vec<f32>, rows: usize, heads: usize, hd: usize, d_u: &mut Vec<f32>) {
+        let n = 2 * hd;
+        d_u[..rows * heads * n].par_chunks_mut(n).enumerate().for_each(|(rh, du)| {
+            du.fill(0.0);
+            for (sign, half) in [(1.0f32, 0), (-1.0f32, n)] {
+                let (p, g) = (&phi[rh * 2 * n + half..rh * 2 * n + half + n], &d_phi[rh * 2 * n + half..rh * 2 * n + half + n]);
+                let dot: f32 = p.iter().zip(g).map(|(p, g)| p * g).sum();
+                for ((d, p), g) in du.iter_mut().zip(p).zip(g) {
+                    *d += sign * p * (g - dot);
+                }
+            }
+        });
+    }
+
     fn attention_residual(&self, x: &Vec<f32>, att: &Vec<f32>, rows: usize, w: usize, beta: f32, y: &mut Vec<f32>) {
         y[..rows * 2 * w].par_chunks_mut(2 * w).enumerate().for_each(|(r, yr)| {
             for j in 0..w {

@@ -14,7 +14,7 @@ use rand::{Rng, RngExt, SeedableRng};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::backend::{bayes_scratch_len, Backend, Gemm, Rope, IGNORE_TARGET};
+use super::backend::{bayes_scratch_len, Backend, Gemm, Rope, HEDGEHOG_EPS, IGNORE_TARGET};
 use crate::neural_networks::network_layers::wavelet_network::decompose_in_wavelet_2d_levels;
 
 pub mod real;
@@ -124,6 +124,13 @@ pub struct EngineConfig {
     /// w x scales, initialized 0: all gates 1 at the start).
     #[serde(default)]
     pub selective_mixer: bool,
+    /// Learned similarity in place of softmax (Hedgehog, Zhang et al., ICLR 2024): per head a feature map
+    /// φ(x) = [softmax(u) | softmax(-u)], u = [Re | Im](x W_h) with complex W_h (hd x hd, separate for q and k,
+    /// initialized to the identity); attention weights φ(q_i)·φ(k_j) / Σ_j φ(q_i)·φ(k_j) over the causal window.
+    /// A kernel φ(q)·φ(k) can also be summed as a running state (linear in the context length). Needs
+    /// `hermitian_scores`.
+    #[serde(default)]
+    pub hedgehog: bool,
     /// Bayes recurrence (`BayesLayers`) in place of attention layers; excludes the wavelet mixer.
     #[serde(default)]
     pub bayes_layers: BayesLayers,
@@ -143,7 +150,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         // New models: full attention over the sequence, complex values, plain residuals (checkpoints without these
         // fields keep the RM behaviour, see the serde defaults).
-        Self { vocab_size: 50282, width: 256, layers: 12, heads: 4, ffn_hidden: 1024, window: 512, seq_len: 512, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, bayes_layers: BayesLayers::None, factorized_head: false, real: false, tokenizer: String::new() }
+        Self { vocab_size: 50282, width: 256, layers: 12, heads: 4, ffn_hidden: 1024, window: 512, seq_len: 512, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: BayesLayers::None, factorized_head: false, real: false, tokenizer: String::new() }
     }
 }
 
@@ -243,6 +250,7 @@ impl EngineConfig {
             "herm-wo-all-wav-hybrid-selective" => Some(Self { selective_mixer: true, ..Self::preset("herm-wo-all-wav-hybrid").unwrap() }),
             "herm-wo-all-wav-hybrid2" => Some(Self { wavelet_mixer: WaveletMixer::Hybrid2, ..Self::preset("herm-wo-all").unwrap() }),
             // Round 4: the winners of round 3 together (QK norm, selective mixer, two mixers per attention).
+            "herm-wo-all-wav-hybrid-hh" => Some(Self { hedgehog: true, ..Self::preset("herm-wo-all-wav-hybrid").unwrap() }),
             "herm-wo-all-wav-hybrid2-qk-sel" => Some(Self { qk_norm: true, selective_mixer: true, ..Self::preset("herm-wo-all-wav-hybrid2").unwrap() }),
             // Round 5, the Bayes models (complex Fourier features, complex damped recurrence, Hermitian readout and
             // normalization) against herm-wo-all-wav-hybrid: Bayes recurrence in place of the wavelet mixer; with only
@@ -314,6 +322,8 @@ pub struct LayerOffsets {
     pub wo: Option<ComplexWeight>,
     /// Complex query scale per head of the QK norm: [re (heads) | im (heads)].
     pub qk_scale: Option<usize>,
+    /// Hedgehog feature maps (hd x hd complex): queries of heads 0..heads, then keys (empty without `hedgehog`).
+    pub hedgehog: Vec<ComplexWeight>,
     /// Wavelet mixer of the layer.
     pub mixer: Option<MixerOffsets>,
     /// Bayes recurrence of the layer.
@@ -432,6 +442,12 @@ impl Layout {
             assert!(!c.value_phase || c.complex_values, "value_phase needs complex_values");
             assert!(!c.selective_mixer || c.wavelet_mixer != WaveletMixer::None, "selective_mixer needs a wavelet mixer");
             let qk_scale = (c.qk_norm && attention).then(|| add(format!("layer{l}.attention.qk_scale"), vec![2, c.heads]));
+            assert!(!c.hedgehog || c.hermitian_scores, "hedgehog needs hermitian_scores");
+            let hedgehog: Vec<ComplexWeight> = if c.hedgehog && attention {
+                ["q", "k"].iter().flat_map(|part| (0..c.heads).map(move |h| (part, h))).map(|(part, h)| complex(&mut add, &format!("layer{l}.attention.phi_{part}{h}"), hd, hd)).collect()
+            } else {
+                Vec::new()
+            };
             assert!(c.wavelet_mixer == WaveletMixer::None || (c.complex_values && c.standard_residual), "the wavelet mixer needs complex_values and standard_residual");
             let mixer = c.layer_has_mixer(l).then(|| {
                 let wvg = complex(&mut add, &format!("layer{l}.mixer.wvg"), w, 2 * w);
@@ -457,7 +473,7 @@ impl Layout {
             let w2 = complex(&mut add, &format!("layer{l}.ffn.w_2"), hf, w);
             let b2 = add(format!("layer{l}.ffn.b_2.re"), vec![w]);
             add(format!("layer{l}.ffn.b_2.im"), vec![w]);
-            layers.push(LayerOffsets { attention_norm, wqkv, ctl_q, ctl_k, wo, qk_scale, mixer, bayes, ffn_norm, w1, b1, w2, b2 });
+            layers.push(LayerOffsets { attention_norm, wqkv, ctl_q, ctl_k, wo, qk_scale, hedgehog, mixer, bayes, ffn_norm, w1, b1, w2, b2 });
         }
         let final_norm = c.standard_residual.then(|| norm(&mut add, "final_norm"));
         let (ctl, head) = if c.tied_head { (0, 0) } else { (add("ctl".into(), vec![2 * w, w]), add("head".into(), vec![w, c.vocab_size])) };
@@ -580,6 +596,12 @@ pub fn initial_parameters(c: &EngineConfig, layout: &Layout, seed: u64) -> Vec<f
             xavier(hd, hd, &mut p[l.ctl_q..l.ctl_q + c.heads * 2 * hd * hd], &mut rng);
             xavier(hd, hd, &mut p[l.ctl_k..l.ctl_k + c.heads * 2 * hd * hd], &mut rng);
         }
+        for phi in &l.hedgehog {
+            // W = I: u = [Re | Im](x) at the start.
+            for m in 0..hd {
+                p[phi.re + m * hd + m] = 1.0;
+            }
+        }
         if let Some(off) = l.qk_scale {
             // c_h = 1 (the selective mixer's Wsel stays 0: all gates 1).
             p[off..off + c.heads].fill(1.0);
@@ -657,6 +679,10 @@ struct LayerActivations<B: Backend> {
     qr: B::Buf,
     kr: B::Buf,
     probs: B::Buf,
+    /// Hedgehog: φ(q), φ(k) (rows x heads·4hd) and the row sums of φ(q_i)·φ(k_j) over the window (plus eps).
+    phq: B::Buf,
+    phk: B::Buf,
+    hsum: B::Buf,
     att: B::Buf,
     /// Attention output after Wo (with `attention_output`).
     att_o: B::Buf,
@@ -722,6 +748,11 @@ struct Workspace<B: Backend> {
     d_theta: B::Buf,
     d_bnorm: B::Buf,
     d_bh: B::Buf,
+    /// Hedgehog: u = [Re | Im](x W_h) of one of q / k, its gradient, and the gradients of φ(q), φ(k).
+    hu: B::Buf,
+    d_hu: B::Buf,
+    d_phq: B::Buf,
+    d_phk: B::Buf,
     bayes_scratch: B::Buf,
 }
 
@@ -742,6 +773,8 @@ struct LayerBlocks<B: Backend> {
     wsel: Option<B::Buf>,
     /// Bayes layer: Wθ, Wvg, Wo.
     bayes: Option<[B::Buf; 3]>,
+    /// Hedgehog feature maps (as `LayerOffsets::hedgehog`).
+    hedgehog: Vec<B::Buf>,
 }
 
 pub struct Model<B: Backend> {
@@ -783,6 +816,7 @@ impl<B: Backend> Model<B> {
                 mixer_wo: l.mixer.as_ref().map(|m| block(&m.wo)),
                 wsel: l.mixer.as_ref().and_then(|m| m.wsel.as_ref()).map(block),
                 bayes: l.bayes.as_ref().map(|bo| [block(&bo.wtheta), block(&bo.wvg), block(&bo.wo)]),
+                hedgehog: l.hedgehog.iter().map(block).collect(),
             })
             .collect();
         let largest = layout.layers.iter().flat_map(Self::block_weights).map(|c| 4 * c.k * c.n).max().unwrap_or(1);
@@ -804,6 +838,7 @@ impl<B: Backend> Model<B> {
         if let Some(bo) = l.bayes {
             weights.extend([bo.wtheta, bo.wvg, bo.wo]);
         }
+        weights.extend(l.hedgehog.iter().copied());
         weights
     }
 
@@ -834,6 +869,9 @@ impl<B: Backend> Model<B> {
                 build(&bo.wvg, &mut bl[1]);
                 build(&bo.wo, &mut bl[2]);
             }
+            for (wt, bl) in l.hedgehog.iter().zip(blocks.hedgehog.iter_mut()) {
+                build(wt, bl);
+            }
         }
     }
 
@@ -858,7 +896,7 @@ impl<B: Backend> Model<B> {
         let hd = c.head_dim();
         let bayes_chunk = c.bayes_chunk();
         let layers = (0..c.layers)
-            .map(|_| LayerActivations {
+            .map(|l| LayerActivations {
                 input: z(rows * 2 * w),
                 h1: z(rows * 2 * w),
                 stats1: z(rows * 3),
@@ -872,6 +910,9 @@ impl<B: Backend> Model<B> {
                 qr: z(rows * w),
                 kr: z(rows * w),
                 probs: z(batch * c.heads * t * t),
+                phq: z(if c.hedgehog && c.layer_has_attention(l) { rows * 4 * w } else { 1 }),
+                phk: z(if c.hedgehog && c.layer_has_attention(l) { rows * 4 * w } else { 1 }),
+                hsum: z(if c.hedgehog && c.layer_has_attention(l) { batch * c.heads * t } else { 1 }),
                 att: z(rows * c.attention_width()),
                 att_o: z(if c.attention_output { rows * 2 * w } else { 1 }),
                 vg: z(if mixer { rows * 4 * w } else { 1 }),
@@ -927,6 +968,10 @@ impl<B: Backend> Model<B> {
             d_theta: z(if bayes { rows * 4 * w } else { 1 }),
             d_bnorm: z(if bayes { rows * 2 * w } else { 1 }),
             d_bh: z(if bayes { rows * 2 * w } else { 1 }),
+            hu: z(if c.hedgehog { rows * 2 * w } else { 1 }),
+            d_hu: z(if c.hedgehog { rows * 2 * w } else { 1 }),
+            d_phq: z(if c.hedgehog { rows * 4 * w } else { 1 }),
+            d_phk: z(if c.hedgehog { rows * 4 * w } else { 1 }),
             bayes_scratch: z(if bayes { bayes_scratch_len(batch, c.heads, hd, t, bayes_chunk) } else { 1 }),
         }
     }
@@ -1119,7 +1164,20 @@ impl<B: Backend> Model<B> {
                 // V_s *= exp(i s f_j) (in place: the attention and its backward pass use the rotated values).
                 b.phase_rotate(&mut a.qkv, 6 * w, 2 * w, 5 * w, rows, t, heads, hd, VALUE_PHASE_BASE, 1.0);
             }
-            if c.hermitian_scores {
+            if c.hedgehog {
+                // φ(q), φ(k): per head u = [Re | Im](x W_h), φ = [softmax(u) | softmax(-u)]; scores φ(q_i)·φ(k_j).
+                for (src, phi, base) in [(&a.qh, &mut a.phq, 0), (&a.kh, &mut a.phk, heads)] {
+                    for h in 0..heads {
+                        let g = Gemm::new(rows, 2 * hd, 2 * hd, false, false).ld(2 * w, 2 * hd, 2 * w).offsets(h * 2 * hd, 0, h * 2 * hd);
+                        b.gemm(&g, src, &blk.hedgehog[base + h], &mut ws.hu);
+                    }
+                    b.hedgehog_features(&ws.hu, rows, heads, hd, phi);
+                }
+                for s in 0..batch {
+                    let g = Gemm::new(t, t, 4 * hd, false, true).ld(4 * w, 4 * w, t).offsets(s * t * 4 * w, s * t * 4 * w, s * heads * t * t).batched(heads, 4 * hd, 4 * hd, t * t);
+                    b.gemm(&g, &a.phq, &a.phk, &mut a.probs);
+                }
+            } else if c.hermitian_scores {
                 // Re(q conj(k)) = [qr | qi] . [kr | ki]: the head-planar rows (2hd per head) directly.
                 let scale = 1.0 / ((2.0 * hd as f64).sqrt() + 1e-12) as f32;
                 for s in 0..batch {
@@ -1138,7 +1196,11 @@ impl<B: Backend> Model<B> {
                     b.gemm(&g, &a.qr, &a.kr, &mut a.probs);
                 }
             }
-            b.softmax_window(&mut a.probs, batch * heads, t, c.window);
+            if c.hedgehog {
+                b.normalize_window(&mut a.probs, batch * heads, t, c.window, HEDGEHOG_EPS, &mut a.hsum);
+            } else {
+                b.softmax_window(&mut a.probs, batch * heads, t, c.window);
+            }
             let aw = c.attention_width();
             for s in 0..batch {
                 // Weighted values: Re(V) at columns 2w + h hd of qkv (and Im(V) at 5w + h hd with complex values).
@@ -1383,8 +1445,32 @@ impl<B: Backend> Model<B> {
                     // dV = d(rotated V) exp(-i s f).
                     b.phase_rotate(&mut ws.d_qkv, 6 * w, 2 * w, 5 * w, rows, t, heads, hd, VALUE_PHASE_BASE, -1.0);
                 }
-                b.softmax_window_backward(&a.probs, &mut ws.d_probs, batch * heads, t);
-                if c.hermitian_scores {
+                if c.hedgehog {
+                    b.normalize_window_backward(&a.probs, &a.hsum, &mut ws.d_probs, batch * heads, t, c.window);
+                    // dφ(q) = dS φ(k), dφ(k) = dS^T φ(q); back through the feature maps to [qr | qi], [kr | ki] and W_h.
+                    for s in 0..batch {
+                        let g = Gemm::new(t, 4 * hd, t, false, false).ld(t, 4 * w, 4 * w).offsets(s * heads * t * t, s * t * 4 * w, s * t * 4 * w).batched(heads, t * t, 4 * hd, 4 * hd);
+                        b.gemm(&g, &ws.d_probs, &a.phk, &mut ws.d_phq);
+                        let g = Gemm::new(t, 4 * hd, t, true, false).ld(t, 4 * w, 4 * w).offsets(s * heads * t * t, s * t * 4 * w, s * t * 4 * w).batched(heads, t * t, 4 * hd, 4 * hd);
+                        b.gemm(&g, &ws.d_probs, &a.phq, &mut ws.d_phk);
+                    }
+                    for (x, phi, d_phi, d_x, base) in [(&a.qh, &a.phq, &ws.d_phq, &mut ws.d_qh, 0), (&a.kh, &a.phk, &ws.d_phk, &mut ws.d_kh, heads)] {
+                        b.hedgehog_features_backward(phi, d_phi, rows, heads, hd, &mut ws.d_hu);
+                        for h in 0..heads {
+                            let weight = lo.hedgehog[base + h];
+                            let g = Gemm::new(2 * hd, 2 * hd, rows, true, false).ld(2 * w, 2 * w, 2 * hd).offsets(h * 2 * hd, h * 2 * hd, 0);
+                            b.gemm(&g, x, &ws.d_hu, &mut self.block_grad);
+                            b.fold_block_grad(&self.block_grad, hd, hd, &mut self.grads, weight.re, weight.im);
+                            let g = Gemm::new(rows, 2 * hd, 2 * hd, false, true).ld(2 * w, 2 * hd, 2 * w).offsets(h * 2 * hd, 0, h * 2 * hd);
+                            b.gemm(&g, &ws.d_hu, &blk.hedgehog[base + h], d_x);
+                        }
+                    }
+                } else {
+                    b.softmax_window_backward(&a.probs, &mut ws.d_probs, batch * heads, t);
+                }
+                if c.hedgehog {
+                    // d_qh, d_kh written above.
+                } else if c.hermitian_scores {
                     // d[qr|qi] = scale dS [kr|ki], d[kr|ki] = scale dS^T [qr|qi] (head-planar).
                     let hscale = 1.0 / ((2.0 * hd as f64).sqrt() + 1e-12) as f32;
                     for s in 0..batch {

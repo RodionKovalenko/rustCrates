@@ -251,6 +251,66 @@ extern "C" __global__ void softmax_window_backward(const float* p, float* dp, i6
     for (i64 j = threadIdx.x; j < t; j += blockDim.x) d[j] = pr[j] * (d[j] - dot);
 }
 
+// Hedgehog weights: one block per score row; A / (Σ_window A + eps) inside the causal window, 0 outside.
+extern "C" __global__ void normalize_window(float* s, i64 t, i64 window, float eps, float* sums) {
+    __shared__ float shared[32];
+    i64 row = blockIdx.x, i = row % t;
+    i64 first = i > window ? i - window : 0;
+    float* v = s + row * t;
+    float sum = 0.0f;
+    for (i64 j = threadIdx.x; j < t; j += blockDim.x) {
+        float e = (j >= first && j <= i) ? v[j] : 0.0f;
+        v[j] = e;
+        sum += e;
+    }
+    sum = block_sum(sum, shared) + eps;
+    float inv = 1.0f / sum;
+    for (i64 j = threadIdx.x; j < t; j += blockDim.x) v[j] *= inv;
+    if (threadIdx.x == 0) sums[row] = sum;
+}
+
+extern "C" __global__ void normalize_window_backward(const float* p, const float* sums, float* dp, i64 t, i64 window) {
+    __shared__ float shared[32];
+    i64 row = blockIdx.x, i = row % t;
+    i64 first = i > window ? i - window : 0;
+    const float* pr = p + row * t;
+    float* d = dp + row * t;
+    float dot = 0.0f;
+    for (i64 j = threadIdx.x; j < t; j += blockDim.x) dot += pr[j] * d[j];
+    dot = block_sum(dot, shared);
+    float inv = 1.0f / sums[row];
+    for (i64 j = threadIdx.x; j < t; j += blockDim.x) d[j] = (j >= first && j <= i) ? (d[j] - dot) * inv : 0.0f;
+}
+
+// Hedgehog feature map: one thread per (row·head, half); phi = softmax(±u) over the 2hd entries of u.
+extern "C" __global__ void hedgehog_features(const float* u, i64 rows_heads, i64 hd, float* phi) {
+    GRID_STRIDE(idx, rows_heads * 2) {
+        i64 rh = idx / 2, n = 2 * hd;
+        float sign = (idx % 2 == 0) ? 1.0f : -1.0f;
+        const float* x = u + rh * n;
+        float* out = phi + rh * 2 * n + (idx % 2) * n;
+        float m = NEG_INF;
+        for (i64 k = 0; k < n; k++) m = fmaxf(m, sign * x[k]);
+        float sum = 0.0f;
+        for (i64 k = 0; k < n; k++) { float e = expf(sign * x[k] - m); out[k] = e; sum += e; }
+        float inv = 1.0f / sum;
+        for (i64 k = 0; k < n; k++) out[k] *= inv;
+    }
+}
+
+// One thread per (row·head, entry k of u): du_k = p+_k (g+_k - <p+, g+>) - p-_k (g-_k - <p-, g->).
+extern "C" __global__ void hedgehog_features_backward(const float* phi, const float* d_phi, i64 rows_heads, i64 hd, float* d_u) {
+    i64 n = 2 * hd;
+    GRID_STRIDE(idx, rows_heads * n) {
+        i64 rh = idx / n, k = idx % n;
+        const float* p = phi + rh * 2 * n;
+        const float* g = d_phi + rh * 2 * n;
+        float dot_pos = 0.0f, dot_neg = 0.0f;
+        for (i64 q = 0; q < n; q++) { dot_pos += p[q] * g[q]; dot_neg += p[n + q] * g[n + q]; }
+        d_u[idx] = p[k] * (g[k] - dot_pos) - p[n + k] * (g[n + k] - dot_neg);
+    }
+}
+
 extern "C" __global__ void attention_residual(const float* x, const float* att, i64 rows, i64 w, float beta, float* y) {
     GRID_STRIDE(idx, rows * 2 * w) {
         i64 r = idx / (2 * w), j = idx % (2 * w);

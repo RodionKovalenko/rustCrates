@@ -19,7 +19,7 @@ pub const KERNELS: &str = include_str!("kernels.cu");
 
 const KERNEL_NAMES: &[&str] = &[
     "fill", "copy", "axpy", "scale", "sum_squares", "to_half", "build_block", "fold_block_grad", "add_row_vector", "column_sums", "layer_norm",
-    "layer_norm_backward", "rope_to_heads", "rope_from_heads", "softmax_window", "softmax_window_backward", "attention_residual", "real_part_scaled",
+    "layer_norm_backward", "rope_to_heads", "rope_from_heads", "softmax_window", "softmax_window_backward", "normalize_window", "normalize_window_backward", "hedgehog_features", "hedgehog_features_backward", "attention_residual", "real_part_scaled",
     "gated", "gated_backward", "leaky_residual", "leaky_residual_backward", "cross_entropy", "embed", "embed_backward", "adamw",
     "rms_norm", "rms_norm_backward", "swiglu", "swiglu_backward", "rope_rows", "wavelet_conv", "wavelet_conv_backward_input", "wavelet_conv_backward_taps",
     "wavelet_conv_backward_gates", "head_norm", "head_norm_backward", "phase_rotate", "bayes_fwd_local", "bayes_fwd_carry", "bayes_fwd_start", "bayes_bwd_local", "bayes_bwd_carry", "bayes_bwd_chunks",
@@ -318,6 +318,26 @@ impl Backend for CudaBackend {
     fn softmax_window_backward(&self, p: &CudaSlice<f32>, dp: &mut CudaSlice<f32>, groups: usize, t: usize) {
         let tt = t as i64;
         unsafe { self.stream.launch_builder(self.f("softmax_window_backward")).arg(p).arg(dp).arg(&tt).launch(per_row(groups * t)) }.expect("softmax_window_backward");
+    }
+
+    fn normalize_window(&self, s: &mut CudaSlice<f32>, groups: usize, t: usize, window: usize, eps: f32, sums: &mut CudaSlice<f32>) {
+        let (tt, ww) = (t as i64, window as i64);
+        unsafe { self.stream.launch_builder(self.f("normalize_window")).arg(s).arg(&tt).arg(&ww).arg(&eps).arg(sums).launch(per_row(groups * t)) }.expect("normalize_window");
+    }
+
+    fn normalize_window_backward(&self, p: &CudaSlice<f32>, sums: &CudaSlice<f32>, dp: &mut CudaSlice<f32>, groups: usize, t: usize, window: usize) {
+        let (tt, ww) = (t as i64, window as i64);
+        unsafe { self.stream.launch_builder(self.f("normalize_window_backward")).arg(p).arg(sums).arg(dp).arg(&tt).arg(&ww).launch(per_row(groups * t)) }.expect("normalize_window_backward");
+    }
+
+    fn hedgehog_features(&self, u: &CudaSlice<f32>, rows: usize, heads: usize, hd: usize, phi: &mut CudaSlice<f32>) {
+        let (rh, h) = ((rows * heads) as i64, hd as i64);
+        unsafe { self.stream.launch_builder(self.f("hedgehog_features")).arg(u).arg(&rh).arg(&h).arg(phi).launch(grid(rows * heads * 2)) }.expect("hedgehog_features");
+    }
+
+    fn hedgehog_features_backward(&self, phi: &CudaSlice<f32>, d_phi: &CudaSlice<f32>, rows: usize, heads: usize, hd: usize, d_u: &mut CudaSlice<f32>) {
+        let (rh, h) = ((rows * heads) as i64, hd as i64);
+        unsafe { self.stream.launch_builder(self.f("hedgehog_features_backward")).arg(phi).arg(d_phi).arg(&rh).arg(&h).arg(d_u).launch(grid(rows * heads * 2 * hd)) }.expect("hedgehog_features_backward");
     }
 
     fn attention_residual(&self, x: &CudaSlice<f32>, att: &CudaSlice<f32>, rows: usize, w: usize, beta: f32, y: &mut CudaSlice<f32>) {
