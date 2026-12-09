@@ -675,3 +675,40 @@ Das beste Modell herm-wo-all-wav-hybrid bleibt unverändert; die drei neuen Pres
   bayes-noattn zeigen, wie viel echte Attention nötig ist, zusammen mit der faktorisierten Ausgabe.
   Tests: Gradientenprüfung (finite Differenzen) aller drei Modelle und gezielt für λ, Wθ, Wvg, Norm und
   Gruppentabelle; P(v) summiert über alle V zu 1; CPU/GPU-Vergleich im GPU-Selbsttest vor jedem Lauf.
+
+12. GEPLANT (09.12.2026): ERSATZ FÜR ATTENTION UND TORUS-AUSGABE
+───────────────────────────────────────────────────────────────
+Ziel: ein komplexes Modell ohne Attention (keine T x T-Tabelle) und mit schneller Ausgabeschicht.
+Reihenfolge (Absprache): erst einen Ersatz für Attention finden, dann die Torus-Ausgabe bauen.
+
+12a. Warum die Bayes-Schicht (Abschnitt 11) Attention nicht ersetzt
+  - Bei 512 Tokens ist der Aufwand gleich (T·hd² ≈ T²·hd), linear lohnt sich erst bei langem Kontext.
+  - Additives Gedächtnis S ← λS + φk vᴴ überschreibt ungeordnet (schwaches Wiederfinden); φ = e^{iθ} mit nur
+    linearem θ kann die spitzen Softmax-Gewichte nicht nachbilden.
+
+12b. Kandidaten für den Ersatz
+  - Gelernte Ähnlichkeit (Hedgehog, ICLR 2024, arXiv 2402.04347): sim(q, k) = φ(q)ᴴ φ(k) mit trainierter
+    Merkmalsabbildung φ (kleines Netz, spitze Exponential-Aktivierung), trainiert auf die Softmax-Gewichte des
+    besten Modells als Lernziel; danach Attention durch die lineare Form ersetzen und kurz nachtrainieren.
+    Eine trainierte Funktion sim(q, k) als Ganzes (additive Attention) hilft nicht: sie muss für jedes Paar
+    ausgewertet werden (T²); linear wird es nur, wenn sim in φ(q)ᴴ φ(k) zerfällt (Mercer, Bochner:
+    verschiebungsinvariante Kerne = Mittel komplexer Exponentiale).
+  - Delta-Regel (Gated DeltaNet, ICLR 2025, arXiv 2412.06464): S ← λ S (I − β φk φkᴴ) + β v φkᴴ; liest erst,
+    was zu k gespeichert ist, und schreibt nur den Fehler (rekursive kleinste Quadrate, verwandt mit dem
+    Kalman-Filter, also eine echte Bayes-Aktualisierung). Schnell nur mit Abschnitts-Kernel in WY-Form
+    (arXiv 2406.06484). Grenze: ganz ohne Attention bleibt beim exakten Wiederfinden eine Lücke
+    (arXiv 2507.06457: bestes Verhältnis linear : Attention 3:1 bis 6:1).
+
+12c. Torus-Ausgabe (vom Nutzer gewünscht, Bau nach 12b)
+  - Jedes Token v bekommt 3 Koordinaten (k1, k2, k3), je eine von 37 Stellungen auf einem Kreis (37³ = 50.653
+    ≥ 50.282). Drei kleine Ausgabeschichten liefern je eine komplexe Zahl z_d.
+  - P(k_d = k) ∝ exp(|z_d| · cos(arg z_d − 2πk/37)) (von-Mises-Verteilung, die Normalverteilung auf dem Kreis);
+    allgemeiner mehrere komplexe Ausgaben pro Kreis für mehr als eine Spitze.
+  - Kettenregel exakt: P(v) = P(k1) · P(k2 | k1) · P(k3 | k1, k2); Schicht 2 und 3 bekommen die vorigen
+    Koordinaten als Eingabe. Damit weiter eine echte Verteilung über das ganze Vokabular.
+  - Kosten 3 x 37 = 111 Ausgaben statt 50.282 (Einbettung/Ausgabe ist im kleinen Modell etwa die Hälfte der
+    Parameter).
+  - Koordinaten nicht zufällig vergeben (bei Oda et al. 2017, arXiv 1704.06918, verliert ein einfacher
+    Bit-Code deutlich): Tokens nach ihren gelernten Einbettungen hierarchisch clustern (k1 grob, k3 fein);
+    häufige Tokens ggf. mit eigenem Platz.
+  - Vergleich: bestes Modell + Torus-Ausgabe gegen bestes Modell (9000 Schritte), Geschwindigkeit messen.
