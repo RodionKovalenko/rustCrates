@@ -239,6 +239,21 @@ Erkenntnisse:
     trotz +5,7 M Parametern, und 28 % langsamer. Attention und Mischer abwechselnd ist die bessere Aufteilung.
   - Abstand zum reellen Modell noch 0,11 (herm-wo-all-wav-hybrid 3,025 gegenüber real 2,920).
 
+Runde 6 (09.12.2026), gelernte Ähnlichkeit statt Softmax (Hedgehog, Abschnitt 12b), LR 6e-4:
+  Architektur                 Schritt 1000   1500   3000   4500   6000   7500   9000   Tokens/s
+  herm-wo-all-wav-hybrid           4,12   3,82   3,33   3,12   2,98   2,89   2,845   11.450
+  herm-wo-all-wav-hybrid-hh        4,12   3,84   3,47   3,28   3,13   3,05   3,009    9.540
+
+  - GPU-Selbsttest bestanden (Verlust CPU 12,983098 / GPU 12,983099, Gradienten bis 1,9e-6 gleich), alle 9000
+    Schritte in 2,2 h, stabil (Gradientennorm 0,70, nichts übersprungen).
+  - Bis Schritt 1000 gleichauf, danach wächst die Lücke auf +0,14 (3000) bis +0,16 (9000). Bei gleicher
+    Schrittzahl auch schlechter als bayes-hybrid (3,38 bei 3000), das sechs echte Softmax-Schichten behält.
+  - Langsamer (9.540 statt 11.450 Tokens/s), weil noch die parallele T x T-Form läuft, plus 2 GEMMs für φ
+    und die doppelte Merkmalsbreite (4·hd statt 2·hd) in der Score-GEMM.
+  Fazit Runde 6: von Grund auf trainiert ersetzt die gelernte Ähnlichkeit die Softmax nicht gleichwertig
+  (Endverlust +0,16). Das deckt sich mit dem Hedgehog-Artikel, der die Lücke erst durch Destillation auf die
+  Softmax-Gewichte eines fertigen Modells schließt; das ist hier noch nicht gemacht.
+
 Runde 5 (09.12.2026), Bayes-Modelle (Abschnitt 11), LR 6e-4, Trainingszeit bis 2,2 h:
   Architektur        Schritt 1500   3000   4500   5500   Ende                 Tokens/s
   herm-wo-all-wav-hybrid    3,82   3,33   3,12   3,01   2,845 (9000)         11.450
@@ -710,6 +725,10 @@ Reihenfolge (Absprache): erst einen Ersatz für Attention finden, dann die Torus
   (T x T-Tabelle aus GEMMs, gleiche Rechenweise wie Attention); die Summe Σ_j φ(k_j) v_jᵀ lässt sich genauso als
   fortlaufender Zustand rechnen (linear in der Kontextlänge) – diese Form kommt, wenn die Qualität reicht.
   Rückwärts von Hand (Normierung, Softmax beider Hälften, Blockmatrix), geprüft mit finiten Differenzen.
+  Ergebnis (Runde 6, Abschnitt 7): 3,009 nach 9000 Schritten gegenüber 2,845 beim besten Modell, 9.540 statt
+  11.450 Tokens/s (parallele Form). Von Grund auf trainiert also kein gleichwertiger Ersatz. Nächster Schritt
+  laut Artikel: φ auf die Softmax-Gewichte des fertigen besten Modells destillieren (Verlust KL(Softmax ‖ a)),
+  dann mit linearer Form kurz nachtrainieren.
 
 12c. Torus-Ausgabe (vom Nutzer gewünscht, Bau nach 12b)
   - Jedes Token v bekommt 3 Koordinaten (k1, k2, k3), je eine von 37 Stellungen auf einem Kreis (37³ = 50.653
