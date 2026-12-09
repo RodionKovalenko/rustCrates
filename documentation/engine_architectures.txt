@@ -243,6 +243,7 @@ Runde 5 (09.12.2026), Bayes-Modelle (Abschnitt 11), LR 6e-4, Trainingszeit bis 2
   Architektur        Schritt 1500   3000   4500   5500   Ende                 Tokens/s
   herm-wo-all-wav-hybrid    3,82   3,33   3,12   3,01   2,845 (9000)         11.450
   bayes-hybrid              3,86   3,38   3,16   3,06   3,037 (5831, Zeit)    6.050
+  bayes-2attn               3,97   3,57    –      –    3,535 (3223, Zeit)    3.350
 
   - bayes-hybrid (Bayes-Schicht statt Wavelet-Mischer, sonst gleich): GPU-Selbsttest bestanden (Gradienten bis
     1,4e-6 gleich), lernt stabil (Gradientennorm 0,60), bei gleicher Schrittzahl aber 0,04–0,05 schlechter und
@@ -250,6 +251,11 @@ Runde 5 (09.12.2026), Bayes-Modelle (Abschnitt 11), LR 6e-4, Trainingszeit bis 2
     512 Positionen mit wenig Parallelität. Wegen des Zeitlimits nur 5831 von 9000 Schritten (die Lernrate war
     noch nicht abgefallen); der Endwert 3,037 ist daher nicht direkt mit 2,845 vergleichbar.
     Danach Kernel abschnittsweise parallel gemacht (Abschnitt 11b); Wiederholung mit vollen 9000 Schritten folgt.
+  - bayes-2attn (10 Bayes-Schichten, Attention nur in Schicht 6 und 12, faktorisierte Ausgabe): GPU-Selbsttest
+    bestanden (Gradienten bis 1,3e-6 gleich), lernt stabil, ist aber deutlich schlechter: bei Schritt 1500 +0,15,
+    bei 3000 +0,24 gegenüber dem besten Modell, und die Lücke wächst. Mit dem alten Schritt-für-Schritt-Kernel nur
+    3.350 Tokens/s, daher nur 3223 Schritte. Die beiden Änderungen (weniger Attention, faktorisierte Ausgabe)
+    sind in diesem Lauf nicht getrennt; bayes-noattn zeigt, wie viel ohne jede Attention verloren geht.
 
 Runde 4 (05.12.2026), alle mit LR 6e-4, Trainingszeit bis 2,2 h:
   Architektur                 Schritt 1500   3000   4500   6000   7500   9000   Tokens/s
