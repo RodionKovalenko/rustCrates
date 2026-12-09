@@ -239,6 +239,17 @@ Erkenntnisse:
     trotz +5,7 M Parametern, und 28 % langsamer. Attention und Mischer abwechselnd ist die bessere Aufteilung.
   - Abstand zum reellen Modell noch 0,11 (herm-wo-all-wav-hybrid 3,025 gegenüber real 2,920).
 
+Runde 5 (09.12.2026), Bayes-Modelle (Abschnitt 11), LR 6e-4, Trainingszeit bis 2,2 h:
+  Architektur        Schritt 1500   3000   4500   5500   Ende                 Tokens/s
+  herm-wo-all-wav-hybrid    3,82   3,33   3,12   3,01   2,845 (9000)         11.450
+  bayes-hybrid              3,86   3,38   3,16   3,06   3,037 (5831, Zeit)    6.050
+
+  - bayes-hybrid (Bayes-Schicht statt Wavelet-Mischer, sonst gleich): GPU-Selbsttest bestanden (Gradienten bis
+    1,4e-6 gleich), lernt stabil (Gradientennorm 0,60), bei gleicher Schrittzahl aber 0,04–0,05 schlechter und
+    nur halb so schnell (6.050 statt 11.450 Tokens/s): der Rekurrenz-Kernel läuft Schritt für Schritt über die
+    512 Positionen mit wenig Parallelität. Wegen des Zeitlimits nur 5831 von 9000 Schritten (die Lernrate war
+    noch nicht abgefallen); der Endwert 3,037 ist daher nicht direkt mit 2,845 vergleichbar.
+
 Runde 4 (05.12.2026), alle mit LR 6e-4, Trainingszeit bis 2,2 h:
   Architektur                 Schritt 1500   3000   4500   6000   7500   9000   Tokens/s
   herm-wo-all-wav-hybrid (Kontrolle)  3,82   3,33   3,12   2,98   2,89   2,85    11.450
