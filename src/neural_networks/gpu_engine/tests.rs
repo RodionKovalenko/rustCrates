@@ -560,6 +560,11 @@ fn wavelet_conv_is_causal_and_matches_a_direct_sum() {
 /// Finite differences (step h; the variants checked here are smooth) for the given entries (segment name, index in
 /// the segment) of a model with parameters perturbed like in `check_architecture`.
 fn check_entries(config: &EngineConfig, entries: &[(String, usize)], h: f32) -> usize {
+    check_entries_of(config, entries, h, false)
+}
+
+/// `check_entries` of the language-model loss, or (`distill`) of the distillation loss.
+fn check_entries_of(config: &EngineConfig, entries: &[(String, usize)], h: f32, distill: bool) -> usize {
     use super::backend::Backend;
     let model = Model::new(CpuBackend, config.clone(), 5);
     let mut params = CpuBackend.download(&model.params);
@@ -570,6 +575,7 @@ fn check_entries(config: &EngineConfig, entries: &[(String, usize)], h: f32) -> 
     }
     let window = windows(config, 2, 11);
     let mut model = Model::from_parameters(CpuBackend, config.clone(), &params);
+    model.distill = distill;
     model.zero_grads();
     model.forward_backward(&window, true, 1.0);
     let grads = CpuBackend.download(&model.grads);
@@ -580,7 +586,9 @@ fn check_entries(config: &EngineConfig, entries: &[(String, usize)], h: f32) -> 
         let loss = |d: f32| {
             let mut p = params.clone();
             p[i] += d;
-            Model::from_parameters(CpuBackend, config.clone(), &p).forward_backward(&window, false, 1.0)
+            let mut m = Model::from_parameters(CpuBackend, config.clone(), &p);
+            m.distill = distill;
+            m.forward_backward(&window, false, 1.0)
         };
         let numeric = (loss(h) - loss(-h)) / (2.0 * h as f64);
         let analytic = grads[i] as f64;
@@ -665,6 +673,42 @@ fn hedgehog_parameters_have_exact_gradients_and_weights_are_causal_distributions
         entries.extend([(2, 1), (9, 20), (13, 37)].map(|(r, c)| (format!("layer0.attention.wqkv.{part}"), r * 3 * 16 + c)));
     }
     assert!(check_entries(&config, &entries, 1e-2) >= 30);
+}
+
+#[test]
+fn distillation_has_exact_feature_map_gradients_and_touches_nothing_else() {
+    use super::backend::Backend;
+    // KL divergence: 0 for equal weights, positive otherwise; d_a = -scale p / (a + floor) inside the window.
+    let (groups, t) = (1, 3);
+    let p = vec![1.0, 0.0, 0.0, 0.5, 0.5, 0.0, 0.2, 0.3, 0.5];
+    let mut d = vec![0.0; 9];
+    let same = CpuBackend.attention_distill(&p, &p, groups, t, 8, 1.0, &mut d);
+    assert!(same.abs() < 1e-4, "{same}");
+    let a = vec![1.0, 0.0, 0.0, 0.9, 0.1, 0.0, 0.6, 0.2, 0.2];
+    assert!(CpuBackend.attention_distill(&p, &a, groups, t, 8, 2.0, &mut d) > 0.1);
+    assert!((d[3] + 2.0 * 0.5 / (0.9 + super::backend::DISTILL_FLOOR)).abs() < 1e-5 && d[5] == 0.0);
+
+    // Gradients of the distillation loss: exact for W_h of both attention layers, zero for every other parameter.
+    let config = EngineConfig { vocab_size: 40, width: 16, layers: 2, heads: 2, ffn_hidden: 12, window: 16, seq_len: 16, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: true, attention_output: true, rms_norm: true, scaled_init: true, tied_head: true, hedgehog: true, ..tiny() };
+    let hd = config.head_dim();
+    let mut entries = Vec::new();
+    for layer in 0..2 {
+        for part in ["re", "im"] {
+            for name in ["phi_q0", "phi_q1", "phi_k0", "phi_k1"] {
+                entries.extend([(0, 0), (1, 6), (5, 2), (7, 7)].map(|(r, c)| (format!("layer{layer}.attention.{name}.{part}"), r * hd + c)));
+            }
+        }
+    }
+    assert!(check_entries_of(&config, &entries, 1e-2, true) >= 40);
+    let mut model = Model::new(CpuBackend, config.clone(), 5);
+    model.distill = true;
+    model.zero_grads();
+    let kl = model.forward_backward(&windows(&config, 2, 3), true, 1.0);
+    assert!(kl > 0.0 && kl.is_finite());
+    for seg in &model.layout.segments {
+        let g = &model.grads[seg.offset..seg.offset + seg.len()];
+        assert_eq!(seg.name.contains("phi_"), g.iter().any(|v| *v != 0.0), "{}", seg.name);
+    }
 }
 
 #[test]
@@ -780,6 +824,69 @@ fn pretrain_learns_saves_and_resumes() {
     pretrain(CpuBackend, &settings).unwrap();
     let (_, _, _, migrated) = load_checkpoint(&settings.checkpoint).unwrap();
     assert_eq!((migrated.shard, migrated.window), (1, Some(8)));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn distillation_keeps_the_teacher_trains_the_feature_maps_and_fine_tunes() {
+    use super::train::{file, load_checkpoint, pretrain, EngineTrainSettings};
+    let dir = std::env::temp_dir().join(format!("engine_distill_test_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = EngineConfig { vocab_size: 40, width: 16, layers: 2, heads: 2, ffn_hidden: 12, window: 16, seq_len: 16, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: true, attention_output: true, rms_norm: true, scaled_init: true, tied_head: true, ..tiny() };
+    let write = |name: &str, n: usize, offset: u16| {
+        let bytes: Vec<u8> = (0..n).flat_map(|i| (((i * i / 3) as u16 + offset) % config.vocab_size as u16).to_le_bytes()).collect();
+        std::fs::write(dir.join(name), bytes).unwrap();
+    };
+    write("train_00000.bin", 6000, 0);
+    write("val_00000.bin", 900, 3);
+    // Teacher: a short softmax run.
+    let mut settings = EngineTrainSettings::new(&dir);
+    settings.checkpoint = dir.join("teacher");
+    settings.config = config.clone();
+    settings.distill_from = None;
+    (settings.steps, settings.batch_size, settings.micro_batch, settings.learning_rate) = (20, 4, 4, 3e-3);
+    (settings.warmup_steps, settings.eval_every, settings.eval_batches, settings.log_every, settings.max_hours) = (5, 10, 2, 10, None);
+    pretrain(CpuBackend, &settings).unwrap();
+    let (_, teacher, _, teacher_state) = load_checkpoint(&settings.checkpoint).unwrap();
+
+    // Distillation: only the feature maps change, and the KL divergence drops.
+    settings.distill_from = Some(dir.join("teacher"));
+    settings.checkpoint = dir.join("student");
+    (settings.steps, settings.eval_every, settings.learning_rate) = (40, 40, 1e-2);
+    let kl_before = {
+        let student_config = EngineConfig { hedgehog: true, ..config.clone() };
+        let params = super::model::transfer_parameters(&config, &teacher, &student_config, 42).unwrap();
+        let mut m = Model::from_parameters(CpuBackend, student_config, &params);
+        m.distill = true;
+        let val: Vec<u32> = super::train::read_shard(&dir.join("val_00000.bin")).unwrap().iter().map(|&v| v as u32).collect();
+        m.forward_backward(&val[..8 * 17], false, 1.0)
+    };
+    pretrain(CpuBackend, &settings).unwrap();
+    let (student_config, student, adam, state) = load_checkpoint(&settings.checkpoint).unwrap();
+    assert!(student_config.hedgehog && adam.is_none());
+    assert_eq!((state.step, state.best_val_loss, state.adam_step), (0, None, 0), "the fine-tuning starts as a new run");
+    assert!(state.window > teacher_state.window, "the data continue after the teacher's");
+    let distilled = std::fs::read_to_string(file(&settings.checkpoint, ".distill.csv")).unwrap();
+    let kl_after: f64 = distilled.lines().last().unwrap().split(',').nth(1).unwrap().parse().unwrap();
+    assert!(kl_after < kl_before, "KL {kl_before} -> {kl_after}");
+    let (old, new) = (super::model::Layout::new(&config), super::model::Layout::new(&student_config));
+    for seg in &new.segments {
+        let s = &student[seg.offset..seg.offset + seg.len()];
+        match old.segment(&seg.name) {
+            Some(t) => assert_eq!(s, &teacher[t.offset..t.offset + t.len()], "{} changed", seg.name),
+            None => assert!(seg.name.contains("phi_")),
+        }
+    }
+
+    // Fine-tuning: a normal resumed run of the student (language-model loss, all parameters).
+    settings.distill_from = None;
+    settings.resume = true;
+    (settings.steps, settings.eval_every, settings.learning_rate) = (10, 10, 1e-3);
+    pretrain(CpuBackend, &settings).unwrap();
+    let (_, tuned, adam, state) = load_checkpoint(&settings.checkpoint).unwrap();
+    assert_eq!(state.step, 10);
+    assert!(adam.is_some() && state.best_val_loss.is_some());
+    assert_ne!(tuned, student);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -952,7 +1059,7 @@ mod cuda_backend {
     fn compare_config(precision: Precision, tolerance: f64, grad_scale: f32, config: EngineConfig) {
         let Some(backend) = gpu(precision) else { return };
         println!("GPU: {}, {config:?}", backend.device_name());
-        let c = crate::neural_networks::gpu_engine::check::compare_backends(backend, &config, grad_scale);
+        let c = crate::neural_networks::gpu_engine::check::compare_backends(backend, &config, grad_scale, false);
         println!("{precision:?}: loss cpu {:.6}, gpu {:.6}; largest relative gradient difference {:.2e} ({}), median {:.2e}", c.loss_cpu, c.loss_gpu, c.worst, c.worst_segment, c.median);
         assert!((c.loss_cpu - c.loss_gpu).abs() < tolerance * c.loss_cpu.abs(), "loss cpu {} gpu {}", c.loss_cpu, c.loss_gpu);
         assert!(c.worst < tolerance, "{precision:?} {}: GPU gradient differs by {:.2e}", c.worst_segment, c.worst);

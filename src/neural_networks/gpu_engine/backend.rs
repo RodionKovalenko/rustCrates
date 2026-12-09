@@ -11,6 +11,8 @@
 /// Target id of a position that does not count in the loss (e.g. the question and context in fine-tuning).
 /// Added to the row sums of the Hedgehog attention weights before normalizing.
 pub const HEDGEHOG_EPS: f32 = 1e-6;
+/// Floor of the student weights in the distillation loss (keeps -p / a bounded where φ gives almost no weight).
+pub const DISTILL_FLOOR: f32 = 1e-6;
 
 /// Steps between the state checkpoints of the GPU Bayes backward pass (must match BAYES_SUB in kernels.cu).
 pub const BAYES_SUB: usize = 8;
@@ -183,6 +185,10 @@ pub trait Backend {
     fn normalize_window(&self, s: &mut Self::Buf, groups: usize, t: usize, window: usize, eps: f32, sums: &mut Self::Buf);
     /// Backward pass of `normalize_window` in place: dA_ij = (dp_ij - Σ_k dp_ik p_ik) / sum_i inside the window.
     fn normalize_window_backward(&self, p: &Self::Buf, sums: &Self::Buf, dp: &mut Self::Buf, groups: usize, t: usize, window: usize);
+    /// Distillation loss of attention weights: per row i of the `groups` t x t blocks, the KL divergence
+    /// Σ_j p_ij ln(p_ij / (a_ij + DISTILL_FLOOR)) of the student weights `a` from the teacher weights `p` over the causal
+    /// window; returns the sum over the rows and writes d_a_ij = -scale p_ij / (a_ij + DISTILL_FLOOR) (0 outside).
+    fn attention_distill(&self, p: &Self::Buf, a: &Self::Buf, groups: usize, t: usize, window: usize, scale: f32, d_a: &mut Self::Buf) -> f64;
     /// Hedgehog feature map: for every row and head, u = `u`[row, h·2hd .. (h+1)·2hd] (rows of heads·2hd floats),
     /// `phi`[row, h·4hd ..] = [softmax(u) | softmax(-u)] (rows of heads·4hd floats).
     fn hedgehog_features(&self, u: &Self::Buf, rows: usize, heads: usize, hd: usize, phi: &mut Self::Buf);

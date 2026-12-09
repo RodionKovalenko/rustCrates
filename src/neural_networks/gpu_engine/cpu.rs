@@ -3,7 +3,7 @@
 
 use rayon::prelude::*;
 
-use super::backend::{Backend, Gemm, Rope, IGNORE_TARGET};
+use super::backend::{Backend, Gemm, Rope, DISTILL_FLOOR, IGNORE_TARGET};
 
 pub struct CpuBackend;
 
@@ -365,6 +365,28 @@ impl Backend for CpuBackend {
                 *dj = if j >= first && j <= i { (*dj - dot) / sums[row] } else { 0.0 };
             }
         });
+    }
+
+    fn attention_distill(&self, p: &Vec<f32>, a: &Vec<f32>, groups: usize, t: usize, window: usize, scale: f32, d_a: &mut Vec<f32>) -> f64 {
+        d_a[..groups * t * t]
+            .par_chunks_mut(t)
+            .enumerate()
+            .map(|(row, d)| {
+                let i = row % t;
+                let first = i.saturating_sub(window);
+                let (pr, ar) = (&p[row * t..(row + 1) * t], &a[row * t..(row + 1) * t]);
+                let mut loss = 0.0f64;
+                for (j, dj) in d.iter_mut().enumerate() {
+                    *dj = 0.0;
+                    if j >= first && j <= i && pr[j] > 0.0 {
+                        let student = ar[j] + DISTILL_FLOOR;
+                        loss += pr[j] as f64 * (pr[j] as f64 / student as f64).ln();
+                        *dj = -scale * pr[j] / student;
+                    }
+                }
+                loss
+            })
+            .sum()
     }
 
     fn hedgehog_features(&self, u: &Vec<f32>, rows: usize, heads: usize, hd: usize, phi: &mut Vec<f32>) {

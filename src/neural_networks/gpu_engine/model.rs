@@ -542,6 +542,22 @@ pub fn wavelet_embedding_table(vocab_size: usize, levels: i32, width: usize, see
 
 /// Initial parameters (as the candle model: wavelet embedding, Xavier weights, biases like `initialize_bias`,
 /// norms gamma = 1, beta = 0, head bias 0).
+/// Parameters of `to` from a trained model of the configuration `from`: every segment of `from` is copied to the
+/// segment of the same name (which must exist with the same size); the segments only `to` has (e.g. the Hedgehog
+/// feature maps) keep their initial values.
+pub fn transfer_parameters(from: &EngineConfig, params: &[f32], to: &EngineConfig, seed: u64) -> Result<Vec<f32>, String> {
+    let (old, new) = (Layout::new(from), Layout::new(to));
+    if params.len() != old.total {
+        return Err(format!("{} parameters, but the configuration has {}", params.len(), old.total));
+    }
+    let mut out = initial_parameters(to, &new, seed);
+    for seg in &old.segments {
+        let target = new.segment(&seg.name).filter(|t| t.len() == seg.len()).ok_or_else(|| format!("segment {} has no counterpart of the same size", seg.name))?;
+        out[target.offset..target.offset + seg.len()].copy_from_slice(&params[seg.offset..seg.offset + seg.len()]);
+    }
+    Ok(out)
+}
+
 pub fn initial_parameters(c: &EngineConfig, layout: &Layout, seed: u64) -> Vec<f32> {
     if c.real {
         return real::real_initial_parameters(c, layout, seed);
@@ -707,6 +723,17 @@ struct LayerActivations<B: Backend> {
 }
 
 /// Buffers for one micro-batch size (`rows` = batch * seq_len token positions).
+/// Output buffers of `Model::hedgehog_backward`.
+struct HedgehogGrads<'a, B: Backend> {
+    d_phq: &'a mut B::Buf,
+    d_phk: &'a mut B::Buf,
+    d_hu: &'a mut B::Buf,
+    block_grad: &'a mut B::Buf,
+    grads: &'a mut B::Buf,
+    d_qh: &'a mut B::Buf,
+    d_kh: &'a mut B::Buf,
+}
+
 struct Workspace<B: Backend> {
     rows: usize,
     batch: usize,
@@ -753,6 +780,8 @@ struct Workspace<B: Backend> {
     d_hu: B::Buf,
     d_phq: B::Buf,
     d_phk: B::Buf,
+    /// Hedgehog weights of one layer during distillation (batch x heads x t x t).
+    hprobs: B::Buf,
     bayes_scratch: B::Buf,
 }
 
@@ -789,6 +818,10 @@ pub struct Model<B: Backend> {
     block_grad: B::Buf,
     workspace: Option<Workspace<B>>,
     real_ws: Option<real::RealWorkspace<B>>,
+    /// Distillation of the Hedgehog feature maps (needs `hedgehog`): the attention layers keep the softmax of the
+    /// Hermitian scores (teacher), `forward_backward` returns the mean KL divergence of the Hedgehog weights from
+    /// the softmax weights and adds only the gradients of the feature maps. Not part of the saved configuration.
+    pub distill: bool,
 }
 
 impl<B: Backend> Model<B> {
@@ -821,7 +854,7 @@ impl<B: Backend> Model<B> {
             .collect();
         let largest = layout.layers.iter().flat_map(Self::block_weights).map(|c| 4 * c.k * c.n).max().unwrap_or(1);
         let block_grad = backend.zeros(largest);
-        let mut model = Self { config, layout, backend, params, grads, blocks, block_grad, workspace: None, real_ws: None };
+        let mut model = Self { config, layout, backend, params, grads, blocks, block_grad, workspace: None, real_ws: None, distill: false };
         model.refresh_blocks();
         model
     }
@@ -883,7 +916,7 @@ impl<B: Backend> Model<B> {
     fn workspace(&mut self, batch: usize) -> Workspace<B> {
         let rows = batch * self.config.seq_len;
         if let Some(ws) = self.workspace.take() {
-            if ws.rows == rows {
+            if ws.rows == rows && (!self.distill || self.backend.len(&ws.hprobs) > 1) {
                 return ws;
             }
         }
@@ -972,6 +1005,7 @@ impl<B: Backend> Model<B> {
             d_hu: z(if c.hedgehog { rows * 2 * w } else { 1 }),
             d_phq: z(if c.hedgehog { rows * 4 * w } else { 1 }),
             d_phk: z(if c.hedgehog { rows * 4 * w } else { 1 }),
+            hprobs: z(if c.hedgehog && self.distill { batch * c.heads * t * t } else { 1 }),
             bayes_scratch: z(if bayes { bayes_scratch_len(batch, c.heads, hd, t, bayes_chunk) } else { 1 }),
         }
     }
@@ -1014,6 +1048,11 @@ impl<B: Backend> Model<B> {
         let inputs = self.backend.upload_ids(inputs);
         let targets = self.backend.upload_ids(targets);
         let mut ws = self.workspace(batch);
+        if self.distill {
+            let loss = self.distill_pass(&mut ws, &inputs, backward, grad_scale);
+            self.workspace = Some(ws);
+            return loss;
+        }
         self.forward(&mut ws, &inputs);
         let loss = match &factor_ids {
             Some((groups, members)) => self.factorized_head(&mut ws, groups, members, backward, grad_scale, counted),
@@ -1121,18 +1160,104 @@ impl<B: Backend> Model<B> {
         let beta = c.residual_beta();
         for i in 0..c.layers {
             self.layer_forward(ws, i);
-            // Layer output y = mid + beta leaky(o): the input of the next layer (or of the head).
-            let (head, tail) = ws.layers.split_at_mut(i + 1);
-            let next = if i + 1 < c.layers { &mut tail[0].input } else { &mut ws.final_x };
-            if c.standard_residual {
-                b.copy(&head[i].mid, 0, next, 0, rows * 2 * w);
-                b.axpy(1.0, &head[i].out, next, rows * 2 * w);
-            } else {
-                b.leaky_residual(&head[i].out, &head[i].mid, rows, w, beta, LEAKY_SLOPE, next);
-            }
+            self.layer_output(ws, i, beta);
         }
         if let Some(n) = l.final_norm {
             b.layer_norm(&ws.final_x, rows, w, NORM_EPSILON, !c.rms_norm, &self.params, n.gamma, n.beta, &mut ws.final_normed, &mut ws.stats_final);
+        }
+    }
+
+    /// Layer output y = mid + beta leaky(o) (or mid + o): the input of the next layer (or of the head).
+    fn layer_output(&self, ws: &mut Workspace<B>, i: usize, beta: f32) {
+        let (b, c) = (&self.backend, &self.config);
+        let (rows, w) = (ws.rows, c.width);
+        let (head, tail) = ws.layers.split_at_mut(i + 1);
+        let next = if i + 1 < c.layers { &mut tail[0].input } else { &mut ws.final_x };
+        if c.standard_residual {
+            b.copy(&head[i].mid, 0, next, 0, rows * 2 * w);
+            b.axpy(1.0, &head[i].out, next, rows * 2 * w);
+        } else {
+            b.leaky_residual(&head[i].out, &head[i].mid, rows, w, beta, LEAKY_SLOPE, next);
+        }
+    }
+
+    /// Distillation pass (`distill`): the teacher forward pass up to the last attention layer; in every attention
+    /// layer the Hedgehog weights of the same queries and keys, their KL divergence from the softmax weights and,
+    /// with `backward`, `grad_scale * d(mean KL)` added to the gradients of the feature maps (nothing else).
+    /// Returns the mean KL divergence per attention row (over layers, heads and positions).
+    fn distill_pass(&mut self, ws: &mut Workspace<B>, inputs: &B::Ids, backward: bool, grad_scale: f32) -> f64 {
+        let c = self.config.clone();
+        assert!(c.hedgehog, "distillation needs a model with hedgehog feature maps");
+        let (rows, batch, w, t, heads) = (ws.rows, ws.batch, c.width, c.seq_len, c.heads);
+        let attention: Vec<usize> = (0..c.layers).filter(|&l| c.layer_has_attention(l)).collect();
+        let count = (attention.len() * batch * heads * t) as f64;
+        let scale = (grad_scale as f64 / count) as f32;
+        let l = &self.layout;
+        self.backend.embed(&self.params, l.embedding_re, l.embedding_im, inputs, 0, rows, w, &mut ws.embedded);
+        self.backend.layer_norm(&ws.embedded, rows, w, NORM_EPSILON, !c.rms_norm, &self.params, l.input_norm.gamma, l.input_norm.beta, &mut ws.layers[0].input, &mut ws.stats0);
+        let mut loss = 0.0;
+        let last = attention.last().copied().unwrap_or(0);
+        for i in 0..=last {
+            self.layer_forward(ws, i);
+            if c.layer_has_attention(i) {
+                let b = &self.backend;
+                let blk = &self.blocks[i];
+                let a = &mut ws.layers[i];
+                Self::hedgehog_scores(b, &c, blk, rows, batch, &a.qh, &a.kh, &mut ws.hu, &mut a.phq, &mut a.phk, &mut ws.hprobs);
+                b.normalize_window(&mut ws.hprobs, batch * heads, t, c.window, HEDGEHOG_EPS, &mut a.hsum);
+                loss += b.attention_distill(&a.probs, &ws.hprobs, batch * heads, t, c.window, scale, &mut ws.d_probs);
+                if backward {
+                    b.normalize_window_backward(&ws.hprobs, &a.hsum, &mut ws.d_probs, batch * heads, t, c.window);
+                    let bufs = HedgehogGrads { d_phq: &mut ws.d_phq, d_phk: &mut ws.d_phk, d_hu: &mut ws.d_hu, block_grad: &mut self.block_grad, grads: &mut self.grads, d_qh: &mut ws.d_qh, d_kh: &mut ws.d_kh };
+                    Self::hedgehog_backward(b, &c, &self.layout.layers[i], blk, rows, batch, &a.qh, &a.kh, &a.phq, &a.phk, &ws.d_probs, bufs);
+                }
+            }
+            if i < last {
+                self.layer_output(ws, i, c.residual_beta());
+            }
+        }
+        loss / count
+    }
+
+    /// Hedgehog scores φ(q_i)·φ(k_j) of all heads (unnormalized, batch x heads x t x t in `scores`): per head
+    /// u = [Re | Im](x W_h), φ = [softmax(u) | softmax(-u)] (in `phq`, `phk`).
+    #[allow(clippy::too_many_arguments)]
+    fn hedgehog_scores(b: &B, c: &EngineConfig, blk: &LayerBlocks<B>, rows: usize, batch: usize, qh: &B::Buf, kh: &B::Buf, hu: &mut B::Buf, phq: &mut B::Buf, phk: &mut B::Buf, scores: &mut B::Buf) {
+        let (w, t, heads, hd) = (c.width, c.seq_len, c.heads, c.head_dim());
+        for (src, phi, base) in [(qh, &mut *phq, 0), (kh, &mut *phk, heads)] {
+            for h in 0..heads {
+                let g = Gemm::new(rows, 2 * hd, 2 * hd, false, false).ld(2 * w, 2 * hd, 2 * w).offsets(h * 2 * hd, 0, h * 2 * hd);
+                b.gemm(&g, src, &blk.hedgehog[base + h], hu);
+            }
+            b.hedgehog_features(hu, rows, heads, hd, phi);
+        }
+        for s in 0..batch {
+            let g = Gemm::new(t, t, 4 * hd, false, true).ld(4 * w, 4 * w, t).offsets(s * t * 4 * w, s * t * 4 * w, s * heads * t * t).batched(heads, 4 * hd, 4 * hd, t * t);
+            b.gemm(&g, phq, phk, scores);
+        }
+    }
+
+    /// Backward pass of `hedgehog_scores` from d(scores): dφ(q) = dS φ(k), dφ(k) = dS^T φ(q), then through the
+    /// feature maps to d[qr | qi], d[kr | ki] (written) and the gradients of W_h (added).
+    #[allow(clippy::too_many_arguments)]
+    fn hedgehog_backward(b: &B, c: &EngineConfig, lo: &LayerOffsets, blk: &LayerBlocks<B>, rows: usize, batch: usize, qh: &B::Buf, kh: &B::Buf, phq: &B::Buf, phk: &B::Buf, d_scores: &B::Buf, g: HedgehogGrads<B>) {
+        let (w, t, heads, hd) = (c.width, c.seq_len, c.heads, c.head_dim());
+        for s in 0..batch {
+            let gm = Gemm::new(t, 4 * hd, t, false, false).ld(t, 4 * w, 4 * w).offsets(s * heads * t * t, s * t * 4 * w, s * t * 4 * w).batched(heads, t * t, 4 * hd, 4 * hd);
+            b.gemm(&gm, d_scores, phk, g.d_phq);
+            let gm = Gemm::new(t, 4 * hd, t, true, false).ld(t, 4 * w, 4 * w).offsets(s * heads * t * t, s * t * 4 * w, s * t * 4 * w).batched(heads, t * t, 4 * hd, 4 * hd);
+            b.gemm(&gm, d_scores, phq, g.d_phk);
+        }
+        for (x, phi, d_phi, d_x, base) in [(qh, phq, &*g.d_phq, g.d_qh, 0), (kh, phk, &*g.d_phk, g.d_kh, heads)] {
+            b.hedgehog_features_backward(phi, d_phi, rows, heads, hd, g.d_hu);
+            for h in 0..heads {
+                let weight = lo.hedgehog[base + h];
+                let gm = Gemm::new(2 * hd, 2 * hd, rows, true, false).ld(2 * w, 2 * w, 2 * hd).offsets(h * 2 * hd, h * 2 * hd, 0);
+                b.gemm(&gm, x, g.d_hu, g.block_grad);
+                b.fold_block_grad(g.block_grad, hd, hd, g.grads, weight.re, weight.im);
+                let gm = Gemm::new(rows, 2 * hd, 2 * hd, false, true).ld(2 * w, 2 * hd, 2 * w).offsets(h * 2 * hd, 0, h * 2 * hd);
+                b.gemm(&gm, g.d_hu, &blk.hedgehog[base + h], d_x);
+            }
         }
     }
 
@@ -1164,19 +1289,10 @@ impl<B: Backend> Model<B> {
                 // V_s *= exp(i s f_j) (in place: the attention and its backward pass use the rotated values).
                 b.phase_rotate(&mut a.qkv, 6 * w, 2 * w, 5 * w, rows, t, heads, hd, VALUE_PHASE_BASE, 1.0);
             }
-            if c.hedgehog {
-                // φ(q), φ(k): per head u = [Re | Im](x W_h), φ = [softmax(u) | softmax(-u)]; scores φ(q_i)·φ(k_j).
-                for (src, phi, base) in [(&a.qh, &mut a.phq, 0), (&a.kh, &mut a.phk, heads)] {
-                    for h in 0..heads {
-                        let g = Gemm::new(rows, 2 * hd, 2 * hd, false, false).ld(2 * w, 2 * hd, 2 * w).offsets(h * 2 * hd, 0, h * 2 * hd);
-                        b.gemm(&g, src, &blk.hedgehog[base + h], &mut ws.hu);
-                    }
-                    b.hedgehog_features(&ws.hu, rows, heads, hd, phi);
-                }
-                for s in 0..batch {
-                    let g = Gemm::new(t, t, 4 * hd, false, true).ld(4 * w, 4 * w, t).offsets(s * t * 4 * w, s * t * 4 * w, s * heads * t * t).batched(heads, 4 * hd, 4 * hd, t * t);
-                    b.gemm(&g, &a.phq, &a.phk, &mut a.probs);
-                }
+            // In distillation the attention keeps the softmax (teacher); the Hedgehog weights are computed beside it.
+            let hedgehog = c.hedgehog && !self.distill;
+            if hedgehog {
+                Self::hedgehog_scores(b, c, blk, rows, batch, &a.qh, &a.kh, &mut ws.hu, &mut a.phq, &mut a.phk, &mut a.probs);
             } else if c.hermitian_scores {
                 // Re(q conj(k)) = [qr | qi] . [kr | ki]: the head-planar rows (2hd per head) directly.
                 let scale = 1.0 / ((2.0 * hd as f64).sqrt() + 1e-12) as f32;
@@ -1196,7 +1312,7 @@ impl<B: Backend> Model<B> {
                     b.gemm(&g, &a.qr, &a.kr, &mut a.probs);
                 }
             }
-            if c.hedgehog {
+            if hedgehog {
                 b.normalize_window(&mut a.probs, batch * heads, t, c.window, HEDGEHOG_EPS, &mut a.hsum);
             } else {
                 b.softmax_window(&mut a.probs, batch * heads, t, c.window);
@@ -1447,24 +1563,8 @@ impl<B: Backend> Model<B> {
                 }
                 if c.hedgehog {
                     b.normalize_window_backward(&a.probs, &a.hsum, &mut ws.d_probs, batch * heads, t, c.window);
-                    // dφ(q) = dS φ(k), dφ(k) = dS^T φ(q); back through the feature maps to [qr | qi], [kr | ki] and W_h.
-                    for s in 0..batch {
-                        let g = Gemm::new(t, 4 * hd, t, false, false).ld(t, 4 * w, 4 * w).offsets(s * heads * t * t, s * t * 4 * w, s * t * 4 * w).batched(heads, t * t, 4 * hd, 4 * hd);
-                        b.gemm(&g, &ws.d_probs, &a.phk, &mut ws.d_phq);
-                        let g = Gemm::new(t, 4 * hd, t, true, false).ld(t, 4 * w, 4 * w).offsets(s * heads * t * t, s * t * 4 * w, s * t * 4 * w).batched(heads, t * t, 4 * hd, 4 * hd);
-                        b.gemm(&g, &ws.d_probs, &a.phq, &mut ws.d_phk);
-                    }
-                    for (x, phi, d_phi, d_x, base) in [(&a.qh, &a.phq, &ws.d_phq, &mut ws.d_qh, 0), (&a.kh, &a.phk, &ws.d_phk, &mut ws.d_kh, heads)] {
-                        b.hedgehog_features_backward(phi, d_phi, rows, heads, hd, &mut ws.d_hu);
-                        for h in 0..heads {
-                            let weight = lo.hedgehog[base + h];
-                            let g = Gemm::new(2 * hd, 2 * hd, rows, true, false).ld(2 * w, 2 * w, 2 * hd).offsets(h * 2 * hd, h * 2 * hd, 0);
-                            b.gemm(&g, x, &ws.d_hu, &mut self.block_grad);
-                            b.fold_block_grad(&self.block_grad, hd, hd, &mut self.grads, weight.re, weight.im);
-                            let g = Gemm::new(rows, 2 * hd, 2 * hd, false, true).ld(2 * w, 2 * hd, 2 * w).offsets(h * 2 * hd, 0, h * 2 * hd);
-                            b.gemm(&g, &ws.d_hu, &blk.hedgehog[base + h], d_x);
-                        }
-                    }
+                    let bufs = HedgehogGrads { d_phq: &mut ws.d_phq, d_phk: &mut ws.d_phk, d_hu: &mut ws.d_hu, block_grad: &mut self.block_grad, grads: &mut self.grads, d_qh: &mut ws.d_qh, d_kh: &mut ws.d_kh };
+                    Self::hedgehog_backward(b, &c, &lo, blk, rows, batch, &a.qh, &a.kh, &a.phq, &a.phk, &ws.d_probs, bufs);
                 } else {
                     b.softmax_window_backward(&a.probs, &mut ws.d_probs, batch * heads, t);
                 }

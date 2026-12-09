@@ -17,7 +17,7 @@ use rand::{seq::SliceRandom, SeedableRng};
 use serde::{Deserialize, Serialize};
 
 use super::backend::Backend;
-use super::model::{EngineConfig, Model};
+use super::model::{transfer_parameters, EngineConfig, Model};
 
 pub const CHECKPOINT: &str = "STORAGE/engine_lm";
 const INITIAL_LOSS_SCALE: f32 = 16384.0;
@@ -41,6 +41,10 @@ pub struct EngineTrainSettings {
     /// Whether the GEMMs run in f16 (then the loss is scaled).
     pub loss_scaling: bool,
     pub config: EngineConfig,
+    /// Distillation (instead of a new model): checkpoint prefix of a trained softmax model (the teacher). Its
+    /// parameters are taken over, Hedgehog feature maps added, and only those are trained to reproduce the softmax
+    /// weights of every attention layer (KL divergence); afterwards the checkpoint is fine-tuned with `resume`.
+    pub distill_from: Option<PathBuf>,
 }
 
 impl EngineTrainSettings {
@@ -60,6 +64,7 @@ impl EngineTrainSettings {
             max_hours: std::env::var("TRAIN_MAX_HOURS").ok().and_then(|h| h.parse().ok()),
             loss_scaling: false,
             config: EngineConfig::default(),
+            distill_from: std::env::var("DISTILL_FROM").ok().filter(|p| !p.is_empty()).map(PathBuf::from),
         }
     }
 }
@@ -187,6 +192,18 @@ pub fn pretrain<B: Backend>(backend: B, settings: &EngineTrainSettings) -> Resul
         let (config, params, adam, state) = load_checkpoint(&settings.checkpoint)?;
         println!("Continuing {} at step {} (best validation loss {:?}, AdamW moments {})", settings.checkpoint.display(), state.step, state.best_val_loss, if adam.is_some() { "restored" } else { "new" });
         (Model::from_parameters(backend, config, &params), state, adam)
+    } else if let Some(teacher) = &settings.distill_from {
+        let (teacher_config, teacher_params, _, teacher_state) = load_checkpoint(teacher)?;
+        if !teacher_config.hermitian_scores || teacher_config.hedgehog {
+            return Err("distillation needs a teacher with Hermitian softmax scores (and without Hedgehog)".into());
+        }
+        let config = EngineConfig { hedgehog: true, ..teacher_config.clone() };
+        let params = transfer_parameters(&teacher_config, &teacher_params, &config, 42)?;
+        println!("Distilling Hedgehog feature maps from {} (step {}, best validation loss {:?}); the data continue at shard {}", teacher.display(), teacher_state.step, teacher_state.best_val_loss, teacher_state.shard);
+        let mut model = Model::from_parameters(backend, config, &params);
+        model.distill = true;
+        let state = EngineTrainState { step: 0, best_val_loss: None, adam_step: 0, loss_scale: INITIAL_LOSS_SCALE, ..teacher_state };
+        (model, state, None)
     } else {
         let mut config = settings.config.clone();
         // A new model takes the tokenizer and vocabulary of the shards (meta.json of prepare_pretrain.py).
@@ -216,6 +233,13 @@ pub fn pretrain<B: Backend>(backend: B, settings: &EngineTrainSettings) -> Resul
     println!("{:.1} M parameters ({:.1} M in the transformer layers)", params_total as f64 / 1e6, layer_params as f64 / 1e6);
 
     let len = model.config.seq_len + 1;
+    if resume {
+        let start = validation_loss(&mut model, &val, settings.micro_batch.clamp(1, settings.batch_size), settings.eval_batches * settings.batch_size);
+        println!("step {}: VALIDATION LOSS {:.4}  (start)", state.step, start);
+    }
+    // In distillation the loss is the KL divergence of the attention weights; only the feature maps have gradients,
+    // and without weight decay AdamW leaves every other parameter exactly as it is.
+    let (weight_decay, loss_name) = if model.distill { (0.0, "DISTILLATION KL") } else { (0.01, "VALIDATION LOSS") };
     if state.window.is_none() {
         // A checkpoint of the earlier random sampling: its shard has been used, the next one starts.
         state.shard += 1;
@@ -237,7 +261,7 @@ pub fn pretrain<B: Backend>(backend: B, settings: &EngineTrainSettings) -> Resul
         if let Some(parent) = settings.checkpoint.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        file(&settings.checkpoint, ".history.csv")
+        file(&settings.checkpoint, if model.distill { ".distill.csv" } else { ".history.csv" })
     })?;
     let (mut loss_sum, mut loss_count, mut window_started) = (0.0, 0usize, Instant::now());
     let (mut norm_sum, mut norm_max, mut skipped) = (0.0f64, 0.0f64, 0usize);
@@ -278,7 +302,7 @@ pub fn pretrain<B: Backend>(backend: B, settings: &EngineTrainSettings) -> Resul
         } else {
             let clip = if norm > 1.0 { 1.0 / norm } else { 1.0 };
             state.adam_step += 1;
-            model.backend.adamw(&mut model.params, &model.grads, &mut m, &mut v, total, lr as f32, 0.9, 0.95, 1e-8, 0.01, (clip / state.loss_scale as f64) as f32, state.adam_step);
+            model.backend.adamw(&mut model.params, &model.grads, &mut m, &mut v, total, lr as f32, 0.9, 0.95, 1e-8, weight_decay, (clip / state.loss_scale as f64) as f32, state.adam_step);
             model.refresh_blocks();
             loss_sum += loss;
             loss_count += 1;
@@ -313,10 +337,17 @@ pub fn pretrain<B: Backend>(backend: B, settings: &EngineTrainSettings) -> Resul
             writeln!(history, "{},{:.6},{:.6}", state.step, val_loss, lr)?;
             if state.best_val_loss.is_none_or(|best| val_loss < best) {
                 state.best_val_loss = Some(val_loss);
-                save_checkpoint(&model, &settings.checkpoint, Some((&m, &v)), &state)?;
-                println!("step {}: VALIDATION LOSS {:.4}  (new best, saved {})", state.step, val_loss, settings.checkpoint.display());
+                if model.distill {
+                    // The fine-tuning continues from here as a new run (step 0, new AdamW moments, no best loss yet).
+                    let next = EngineTrainState { step: 0, best_val_loss: None, adam_step: 0, ..state.clone() };
+                    save_checkpoint(&model, &settings.checkpoint, None, &next)?;
+                    let _ = std::fs::remove_file(file(&settings.checkpoint, ".adam"));
+                } else {
+                    save_checkpoint(&model, &settings.checkpoint, Some((&m, &v)), &state)?;
+                }
+                println!("step {}: {loss_name} {:.4}  (new best, saved {})", state.step, val_loss, settings.checkpoint.display());
             } else {
-                println!("step {}: VALIDATION LOSS {:.4}  (best {:.4}, not saved)", state.step, val_loss, state.best_val_loss.unwrap_or(f64::NAN));
+                println!("step {}: {loss_name} {:.4}  (best {:.4}, not saved)", state.step, val_loss, state.best_val_loss.unwrap_or(f64::NAN));
             }
         }
         if out_of_time {

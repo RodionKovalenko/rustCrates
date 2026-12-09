@@ -24,11 +24,14 @@ pub struct Comparison {
     pub median: f64,
 }
 
-/// Loss and gradients of `config` on the GPU (`grad_scale`: loss scale of the GPU pass, divided out) against the CPU.
-pub fn compare_backends(backend: CudaBackend, config: &EngineConfig, grad_scale: f32) -> Comparison {
+/// Loss and gradients of `config` on the GPU (`grad_scale`: loss scale of the GPU pass, divided out) against the CPU;
+/// with `distill`, of the distillation pass (`Model::distill`) instead of the language-model loss.
+pub fn compare_backends(backend: CudaBackend, config: &EngineConfig, grad_scale: f32, distill: bool) -> Comparison {
     let mut cpu = Model::new(CpuBackend, config.clone(), 3);
     let params = cpu.params.clone();
     let mut gpu = Model::from_parameters(backend, config.clone(), &params);
+    cpu.distill = distill;
+    gpu.distill = distill;
     let t = config.seq_len;
     let mut seed = 9u64;
     let ids: Vec<u32> = (0..3 * (t + 1))
@@ -57,13 +60,13 @@ pub fn compare_backends(backend: CudaBackend, config: &EngineConfig, grad_scale:
     Comparison { loss_cpu, loss_gpu, worst, worst_segment, median }
 }
 
-/// `engine-gpu-check`: compares a small model of the architecture `config` on the GPU (f32 GEMMs) with the CPU;
-/// an error if the loss or a gradient differs by more than `tolerance` (relative).
-pub fn gpu_check(config: &EngineConfig, tolerance: f64) -> Result<String, String> {
+/// `engine-gpu-check`: compares a small model of the architecture `config` on the GPU (f32 GEMMs) with the CPU
+/// (with `distill`: the distillation pass); an error if the loss or a gradient differs by more than `tolerance`.
+pub fn gpu_check(config: &EngineConfig, tolerance: f64, distill: bool) -> Result<String, String> {
     let small = small_config(config);
     let backend = CudaBackend::new(0, Precision::F32)?;
     let device = backend.device_name();
-    let c = compare_backends(backend, &small, 1.0);
+    let c = compare_backends(backend, &small, 1.0, distill);
     let report = format!(
         "{device}: loss cpu {:.6} gpu {:.6}; largest relative gradient difference {:.2e} ({}), median {:.2e}",
         c.loss_cpu, c.loss_gpu, c.worst, c.worst_segment, c.median

@@ -13,13 +13,13 @@ use cudarc::cublas::sys::{cublasComputeType_t, cublasGemmAlgo_t, cublasOperation
 use cudarc::driver::safe::{CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, DevicePtrMut, LaunchConfig, PushKernelArg};
 use cudarc::nvrtc::{compile_ptx_with_opts, CompileOptions};
 
-use super::backend::{Rope, Backend, Gemm};
+use super::backend::{Rope, Backend, Gemm, DISTILL_FLOOR};
 
 pub const KERNELS: &str = include_str!("kernels.cu");
 
 const KERNEL_NAMES: &[&str] = &[
     "fill", "copy", "axpy", "scale", "sum_squares", "to_half", "build_block", "fold_block_grad", "add_row_vector", "column_sums", "layer_norm",
-    "layer_norm_backward", "rope_to_heads", "rope_from_heads", "softmax_window", "softmax_window_backward", "normalize_window", "normalize_window_backward", "hedgehog_features", "hedgehog_features_backward", "attention_residual", "real_part_scaled",
+    "layer_norm_backward", "rope_to_heads", "rope_from_heads", "softmax_window", "softmax_window_backward", "normalize_window", "normalize_window_backward", "attention_distill", "hedgehog_features", "hedgehog_features_backward", "attention_residual", "real_part_scaled",
     "gated", "gated_backward", "leaky_residual", "leaky_residual_backward", "cross_entropy", "embed", "embed_backward", "adamw",
     "rms_norm", "rms_norm_backward", "swiglu", "swiglu_backward", "rope_rows", "wavelet_conv", "wavelet_conv_backward_input", "wavelet_conv_backward_taps",
     "wavelet_conv_backward_gates", "head_norm", "head_norm_backward", "phase_rotate", "bayes_fwd_local", "bayes_fwd_carry", "bayes_fwd_start", "bayes_bwd_local", "bayes_bwd_carry", "bayes_bwd_chunks",
@@ -328,6 +328,17 @@ impl Backend for CudaBackend {
     fn normalize_window_backward(&self, p: &CudaSlice<f32>, sums: &CudaSlice<f32>, dp: &mut CudaSlice<f32>, groups: usize, t: usize, window: usize) {
         let (tt, ww) = (t as i64, window as i64);
         unsafe { self.stream.launch_builder(self.f("normalize_window_backward")).arg(p).arg(sums).arg(dp).arg(&tt).arg(&ww).launch(per_row(groups * t)) }.expect("normalize_window_backward");
+    }
+
+    fn attention_distill(&self, p: &CudaSlice<f32>, a: &CudaSlice<f32>, groups: usize, t: usize, window: usize, scale: f32, d_a: &mut CudaSlice<f32>) -> f64 {
+        let rows = groups * t;
+        let mut scratch = self.scratch.borrow_mut();
+        self.ensure(&mut scratch.floats, rows);
+        let (tt, ww, floor) = (t as i64, window as i64, DISTILL_FLOOR);
+        unsafe { self.stream.launch_builder(self.f("attention_distill")).arg(p).arg(a).arg(&tt).arg(&ww).arg(&scale).arg(&floor).arg(d_a).arg(&mut scratch.floats).launch(per_row(rows)) }.expect("attention_distill");
+        let mut losses = vec![0.0f32; rows];
+        self.stream.memcpy_dtoh(&scratch.floats.slice(0..rows), &mut losses).expect("download distillation losses");
+        losses.iter().map(|l| *l as f64).sum()
     }
 
     fn hedgehog_features(&self, u: &CudaSlice<f32>, rows: usize, heads: usize, hd: usize, phi: &mut CudaSlice<f32>) {

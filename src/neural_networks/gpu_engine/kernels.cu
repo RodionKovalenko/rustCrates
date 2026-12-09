@@ -282,6 +282,29 @@ extern "C" __global__ void normalize_window_backward(const float* p, const float
     for (i64 j = threadIdx.x; j < t; j += blockDim.x) d[j] = (j >= first && j <= i) ? (d[j] - dot) * inv : 0.0f;
 }
 
+// Distillation loss of attention weights: one block per row; KL(p || a + floor) over the causal window and
+// d_a = -scale p / (a + floor) (0 outside the window).
+extern "C" __global__ void attention_distill(const float* p, const float* a, i64 t, i64 window, float scale, float floor_value, float* d_a, float* row_loss) {
+    __shared__ float shared[32];
+    i64 row = blockIdx.x, i = row % t;
+    i64 first = i > window ? i - window : 0;
+    const float* pr = p + row * t;
+    const float* ar = a + row * t;
+    float* d = d_a + row * t;
+    float loss = 0.0f;
+    for (i64 j = threadIdx.x; j < t; j += blockDim.x) {
+        float g = 0.0f;
+        if (j >= first && j <= i && pr[j] > 0.0f) {
+            float student = ar[j] + floor_value;
+            loss += pr[j] * logf(pr[j] / student);
+            g = -scale * pr[j] / student;
+        }
+        d[j] = g;
+    }
+    loss = block_sum(loss, shared);
+    if (threadIdx.x == 0) row_loss[row] = loss;
+}
+
 // Hedgehog feature map: one thread per (row·head, half); phi = softmax(±u) over the 2hd entries of u.
 extern "C" __global__ void hedgehog_features(const float* u, i64 rows_heads, i64 hd, float* phi) {
     GRID_STRIDE(idx, rows_heads * 2) {

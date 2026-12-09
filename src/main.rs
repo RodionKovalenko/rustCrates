@@ -44,6 +44,8 @@ Own GPU engine (hand-written backward pass; on a GPU build with --features gpu-e
                                                        pretrain on token shards of kaggle/prepare_pretrain.py
                                                        (default: 20000 16 0.0003 new 256 f16); checkpoint
                                                        STORAGE/engine_lm.*, only a better model is saved
+                                                       (DISTILL_FROM=<teacher prefix> with new: distil Hedgehog
+                                                       feature maps from a softmax model, then fine-tune with resume)
   engine-bench [micro_batch] [f16|f32] [steps]       training speed of the default model on random tokens
   engine-gpu-check [arch]                            loss and gradients of a small model of the architecture
                                                      (default: ENGINE_ARCH, else new) on the GPU against the CPU
@@ -281,11 +283,14 @@ fn engine_pretrain_command(args: &[String]) -> Result<(), Box<dyn std::error::Er
 fn engine_gpu_check_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use neural_networks::neural_networks::gpu_engine::model::EngineConfig;
     let arch = args.get(2).cloned().or_else(|| std::env::var("ENGINE_ARCH").ok()).unwrap_or_else(|| "new".into());
-    let config = EngineConfig::preset(&arch).ok_or_else(|| format!("unknown architecture {arch}"))?;
+    let mut config = EngineConfig::preset(&arch).ok_or_else(|| format!("unknown architecture {arch}"))?;
+    // With DISTILL_FROM (distillation run): the distillation pass of the architecture with Hedgehog feature maps.
+    let distill = std::env::var("DISTILL_FROM").is_ok_and(|p| !p.is_empty());
+    config.hedgehog |= distill;
     #[cfg(feature = "gpu-engine")]
     {
-        let report = neural_networks::neural_networks::gpu_engine::check::gpu_check(&config, 1e-4)?;
-        println!("GPU check of {arch}: OK. {report}");
+        let report = neural_networks::neural_networks::gpu_engine::check::gpu_check(&config, 1e-4, distill)?;
+        println!("GPU check of {arch}{}: OK. {report}", if distill { " (distillation)" } else { "" });
         Ok(())
     }
     #[cfg(not(feature = "gpu-engine"))]

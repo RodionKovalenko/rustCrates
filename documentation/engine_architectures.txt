@@ -729,6 +729,16 @@ Reihenfolge (Absprache): erst einen Ersatz für Attention finden, dann die Torus
   11.450 Tokens/s (parallele Form). Von Grund auf trainiert also kein gleichwertiger Ersatz. Nächster Schritt
   laut Artikel: φ auf die Softmax-Gewichte des fertigen besten Modells destillieren (Verlust KL(Softmax ‖ a)),
   dann mit linearer Form kurz nachtrainieren.
+  Umgesetzt (09.12.2026): Destillation (Notebook kaggle/distill_engine.ipynb, Umgebungsvariable DISTILL_FROM):
+    Phase 1: Parameter des fertigen Softmax-Modells (Lehrer) unverändert übernehmen (transfer_parameters, Segmente
+             nach Namen), φ-Abbildungen W_h = I ergänzen. In jeder Attention-Schicht laufen Softmax (Lehrer, bleibt
+             im Vorwärtspfad) und Hedgehog nebeneinander auf denselben q, k; Verlust KL(p ‖ a + 1e−6) pro Zeile,
+             gemittelt über Schichten, Heads, Positionen. Gradienten nur für W_h; AdamW ohne Gewichtszerfall lässt
+             alle anderen Parameter bitgenau unverändert (im Test geprüft). Nur Vorwärtspass bis zur letzten
+             Attention-Schicht, daher billig.
+    Phase 2: normales Weitertraining (Sprachmodell-Verlust, alle Parameter) des Schülers, Daten ab der Stelle,
+             an der der Lehrer aufgehört hat.
+  Ziel (Nutzerentscheidung): langer Kontext und schnelle Generierung, nicht schnelleres Vortraining.
 
 12c. Torus-Ausgabe (vom Nutzer gewünscht, Bau nach 12b)
   - Jedes Token v bekommt 3 Koordinaten (k1, k2, k3), je eine von 37 Stellungen auf einem Kreis (37³ = 50.653
