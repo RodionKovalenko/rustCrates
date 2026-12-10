@@ -239,6 +239,28 @@ Erkenntnisse:
     trotz +5,7 M Parametern, und 28 % langsamer. Attention und Mischer abwechselnd ist die bessere Aufteilung.
   - Abstand zum reellen Modell noch 0,11 (herm-wo-all-wav-hybrid 3,025 gegenüber real 2,920).
 
+Runde 8 (10.12.2026), Attention + Wavelet + Bayes im Wechsel (Abschnitt 12d), LR 6e-4, 9000 Schritte:
+  Architektur                 Schritt 1500   3000   4500   6000   7500   9000   Tokens/s   Parameter
+  herm-wo-all-wav-hybrid           3,82   3,33   3,12   2,98   2,89   2,845   11.450      50,4 M
+  bayes-hybrid (Runde 5)           3,86   3,38   3,16   (Zeitlimit bei 5831: 3,037)   6.040      51,8 M
+  bayes-triple                     3,83   3,34   3,13   2,98   2,90   2,853    7.950      51,2 M
+  bayes-triple-local (W = 64)      3,82   3,42   3,21   3,07   2,98   2,934    8.040      51,2 M
+
+  - GPU-Selbsttest beider Presets bestanden (Verlust CPU = GPU 11,634747, Gradienten bis 1,07e-6 gleich); alle
+    9000 Schritte in 2,6 h, stabil (Gradientennorm 0,67–0,69, nichts übersprungen).
+  - bayes-triple ist praktisch gleich gut wie das beste Modell (2,853 statt 2,845, +0,008; die Wiederholung
+    des besten Modells streute nur 0,0004, der Abstand ist also real, aber klein), obwohl es nur 4 statt 6 Softmax-Schichten hat.
+    Ein Drittel der Attention lässt sich also durch die Bayes-Rekurrenz ersetzen, ohne messbaren Verlust.
+  - bayes-triple-local (Attention nur 64 Positionen weit): bis Schritt 1500 gleichauf, danach +0,08–0,09.
+    Weite Softmax-Attention wird also gebraucht; Wavelet (Reichweite 448) und Bayes (fester 64 x 64-Zustand pro
+    Head) ersetzen sie nicht vollständig. Passt zur Theorie: fester Zustand kann nicht exakt abrufen.
+  - Langsamer als das beste Modell (7.950 statt 11.450 Tokens/s): der Bayes-Chunk-Scan ist noch der teuerste Mischer
+    (bayes-hybrid mit 6 Bayes-Schichten: 6.040). local ist nicht schneller, weil die Attention noch die volle
+    T x T-Matrix rechnet und nur maskiert (kein Band-Kernel); bei T = 512 ist das ohnehin nicht der Engpass.
+  Fazit Runde 8: Die Dreier-Kombination hält die Qualität bei 4 Attention-Schichten. Für langen Kontext zählt
+  aber genau der Teil, der in local fehlt: exakter Abruf aus großer Entfernung. Nächster Schritt ist ein Mechanismus,
+  der weit zurück exakt abrufen kann, ohne T² Kosten (12e, HWG), gemessen mit einem synthetischen Abruftest (MQAR).
+
 Runde 7 (09./10.12.2026), Hedgehog durch Destillation (Abschnitt 12b), Lehrer = herm-wo-all-wav-hybrid neu trainiert:
   Lehrer (Wiederholung des besten Modells, LR 6e-4, 9000 Schritte): 2,8455 (Original 2,8451) – reproduzierbar.
   Phase 1, Destillation (nur φ, 1500 Schritte, LR 1e-3, f16): KL pro Attention-Zeile 0,764 (500) → 0,609 (1000)
@@ -787,6 +809,10 @@ Reihenfolge (Absprache): erst einen Ersatz für Attention finden, dann die Torus
   und Bayes (linear in der Länge). Literatur: Griffin (arXiv 2402.19427, lokale Attention + lineare Rekurrenz),
   Samba (arXiv 2406.07522, Mamba + Sliding-Window-Attention). Hält bayes-triple-local die Qualität, ist der nächste
   Schritt ein Band-Kernel (nur |i − j| ≤ 64 rechnen, O(T·W) statt O(T²)) und ein längerer Kontext.
+  Ergebnis (Runde 8, Abschnitt 7): bayes-triple 2,853 (bestes Modell 2,845) – gleichwertig mit 4 statt 6
+  Attention-Schichten; bayes-triple-local 2,934 (+0,08) – die Hypothese "Softmax nur lokal" ist widerlegt, die
+  weiten Heads tragen messbar bei. Der Band-Kernel allein reicht also nicht; gesucht ist exakter Fernabruf
+  unterhalb von O(T²) (Vorschlag HWG: lokales Fenster + dyadische Blockzusammenfassungen + Zoom auf die besten Blöcke).
 
 12c. Torus-Ausgabe (vom Nutzer gewünscht, Bau nach 12b)
   - Jedes Token v bekommt 3 Koordinaten (k1, k2, k3), je eine von 37 Stellungen auf einem Kreis (37³ = 50.653
