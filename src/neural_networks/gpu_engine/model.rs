@@ -286,6 +286,8 @@ impl EngineConfig {
             "bayes-triple-delta" => Some(Self { bayes_delta: true, ..Self::preset("bayes-triple").unwrap() }),
             // Round 11: bayes-triple with pyramid attention (64 tokens exact, then 32 blocks per level).
             "bayes-triple-pyramid" => Some(Self { window: 64, pyramid_blocks: 32, ..Self::preset("bayes-triple").unwrap() }),
+            // The pyramid model with the delta rule in its Bayes layers.
+            "bayes-triple-pyramid-delta" => Some(Self { bayes_delta: true, ..Self::preset("bayes-triple-pyramid").unwrap() }),
             "bayes-triple-local" => Some(Self { window: 64, ..Self::preset("bayes-triple").unwrap() }),
             "bayes-noattn" => Some(Self { bayes_layers: BayesLayers::NoAttention, factorized_head: true, ..Self::preset("herm-wo-all").unwrap() }),
             // Real transformer with about the parameters of the complex model (21 M in the layers, 63 M in total).
