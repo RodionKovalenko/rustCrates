@@ -762,6 +762,21 @@ Reihenfolge (Absprache): erst einen Ersatz für Attention finden, dann die Torus
     Phase 2: normales Weitertraining (Sprachmodell-Verlust, alle Parameter) des Schülers, Daten ab der Stelle,
              an der der Lehrer aufgehört hat.
   Ziel (Nutzerentscheidung): langer Kontext und schnelle Generierung, nicht schnelleres Vortraining.
+  Diagnose pro Schicht und Head (engine-distill-hh-diag, 8 Validierungsfenster, nach 1500 Destillationsschritten;
+  Mittel über die 4 Heads; H = Entropie in nats, max = größtes Gewicht einer Zeile, dist = mittlerer Abstand):
+      Schicht   KL vorher → nachher   H Lehrer / Schüler   max Lehrer / Schüler   dist Lehrer / Schüler
+      0         0,43 → 0,19           4,74 / 5,00          0,10 / 0,05            120 / 123
+      2         0,64 → 0,21           4,48 / 4,79          0,12 / 0,07             96 / 100
+      4         1,77 → 0,54           3,09 / 3,79          0,31 / 0,16             40 / 45
+      6         3,24 → 0,81           1,34 / 2,30          0,67 / 0,39             13 / 17
+      8         2,92 → 0,79           1,64 / 2,58          0,58 / 0,32             16 / 20
+      10        2,69 → 0,98           1,48 / 2,68          0,55 / 0,25             35 / 46
+  Befund: Die KL hängt fast nur an der Schärfe der Lehrer-Gewichte. Die frühen Schichten (0, 2) verteilen ihre
+  Aufmerksamkeit breit und werden gut nachgebildet (KL ≈ 0,2). Die tiefen Schichten (6–10) sind spitz (größtes
+  Gewicht 0,55–0,90, z. B. L10 H0: 0,896 auf im Mittel 5,5 Positionen Abstand); der Schüler erreicht dort nur
+  0,25–0,45 und bleibt zu flach (KL 0,6–1,4). φ (Produkt zweier Softmax-Verteilungen über je 2·hd Merkmale) hat zu
+  wenig Dynamik für scharfe Gewichte. Folgerung: Hybrid – Softmax in den spitzen tiefen Schichten behalten,
+  Hedgehog in den breiten frühen; oder φ mit mehr Dynamik (Temperatur, mehr Merkmale) nur für die tiefen Schichten.
 
 12c. Torus-Ausgabe (vom Nutzer gewünscht, Bau nach 12b)
   - Jedes Token v bekommt 3 Koordinaten (k1, k2, k3), je eine von 37 Stellungen auf einem Kreis (37³ = 50.653
