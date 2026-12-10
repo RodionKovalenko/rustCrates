@@ -705,6 +705,12 @@ fn distillation_has_exact_feature_map_gradients_and_touches_nothing_else() {
     model.zero_grads();
     let kl = model.forward_backward(&windows(&config, 2, 3), true, 1.0);
     assert!(kl > 0.0 && kl.is_finite());
+    // The per-head report averages to the same KL; teacher and student rows are distributions.
+    let report = model.distill_report(&windows(&config, 2, 3));
+    assert_eq!(report.len(), 2 * 2);
+    let mean = report.iter().map(|s| s.kl).sum::<f64>() / report.len() as f64;
+    assert!((mean - kl).abs() < 1e-4 * kl.max(1.0), "{mean} vs {kl}");
+    assert!(report.iter().all(|s| s.teacher_max > 0.0 && s.teacher_max <= 1.0 + 1e-5 && s.student_entropy >= 0.0 && s.teacher_distance >= 0.0));
     for seg in &model.layout.segments {
         let g = &model.grads[seg.offset..seg.offset + seg.len()];
         assert_eq!(seg.name.contains("phi_"), g.iter().any(|v| *v != 0.0), "{}", seg.name);

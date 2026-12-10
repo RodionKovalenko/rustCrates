@@ -14,7 +14,7 @@ use rand::{Rng, RngExt, SeedableRng};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use super::backend::{bayes_scratch_len, Backend, Gemm, Rope, HEDGEHOG_EPS, IGNORE_TARGET};
+use super::backend::{bayes_scratch_len, Backend, Gemm, Rope, DISTILL_FLOOR, HEDGEHOG_EPS, IGNORE_TARGET};
 use crate::neural_networks::network_layers::wavelet_network::decompose_in_wavelet_2d_levels;
 
 pub mod real;
@@ -723,6 +723,48 @@ struct LayerActivations<B: Backend> {
 }
 
 /// Buffers for one micro-batch size (`rows` = batch * seq_len token positions).
+/// Distillation diagnostics of one attention head (means over the rows of the given windows).
+#[derive(Clone, Debug, Default)]
+pub struct HeadDistillStats {
+    pub layer: usize,
+    pub head: usize,
+    /// KL divergence of the Hedgehog weights from the softmax weights.
+    pub kl: f64,
+    /// Entropy (nats) of the softmax (teacher) and Hedgehog (student) weights.
+    pub teacher_entropy: f64,
+    pub student_entropy: f64,
+    /// Largest weight of a row.
+    pub teacher_max: f64,
+    pub student_max: f64,
+    /// Mean distance i - j of the attended positions.
+    pub teacher_distance: f64,
+    pub student_distance: f64,
+}
+
+/// Adds the statistics of the rows of the t x t blocks `p` (teacher) and `a` (student) of one layer to `stats`
+/// (one entry per head; blocks ordered sample x head; sums, divided by the row count by the caller).
+fn add_head_stats(p: &[f32], a: &[f32], batch: usize, heads: usize, t: usize, window: usize, stats: &mut [HeadDistillStats]) {
+    let entropy = |r: &[f32]| -r.iter().filter(|v| **v > 0.0).map(|v| *v as f64 * (*v as f64).ln()).sum::<f64>();
+    let max = |r: &[f32]| r.iter().fold(0.0f32, |m, v| m.max(*v)) as f64;
+    for s in 0..batch {
+        for (h, st) in stats.iter_mut().enumerate().take(heads) {
+            for i in 0..t {
+                let off = ((s * heads + h) * t + i) * t;
+                let (pr, ar) = (&p[off..off + t], &a[off..off + t]);
+                let first = i.saturating_sub(window);
+                let distance = |r: &[f32]| (first..=i).map(|j| r[j] as f64 * (i - j) as f64).sum::<f64>();
+                st.kl += (first..=i).filter(|&j| pr[j] > 0.0).map(|j| pr[j] as f64 * (pr[j] as f64 / (ar[j] + DISTILL_FLOOR) as f64).ln()).sum::<f64>();
+                st.teacher_entropy += entropy(pr);
+                st.student_entropy += entropy(ar);
+                st.teacher_max += max(pr);
+                st.student_max += max(ar);
+                st.teacher_distance += distance(pr);
+                st.student_distance += distance(ar);
+            }
+        }
+    }
+}
+
 /// Output buffers of `Model::hedgehog_backward`.
 struct HedgehogGrads<'a, B: Backend> {
     d_phq: &'a mut B::Buf,
@@ -1049,7 +1091,7 @@ impl<B: Backend> Model<B> {
         let targets = self.backend.upload_ids(targets);
         let mut ws = self.workspace(batch);
         if self.distill {
-            let loss = self.distill_pass(&mut ws, &inputs, backward, grad_scale);
+            let loss = self.distill_pass(&mut ws, &inputs, backward, grad_scale, None);
             self.workspace = Some(ws);
             return loss;
         }
@@ -1063,6 +1105,20 @@ impl<B: Backend> Model<B> {
         }
         self.workspace = Some(ws);
         loss
+    }
+
+    /// Distillation diagnostics per attention layer and head on `windows` (batch x (seq_len + 1) ids; needs
+    /// `distill`): KL divergence and the shape (entropy, largest weight, mean distance) of teacher and student weights.
+    pub fn distill_report(&mut self, windows: &[u32]) -> Vec<HeadDistillStats> {
+        assert!(self.distill, "distill_report needs the distillation mode");
+        let t = self.config.seq_len;
+        let inputs: Vec<u32> = windows.chunks(t + 1).flat_map(|w| w[..t].iter().copied()).collect();
+        let ids = self.backend.upload_ids(&inputs);
+        let mut ws = self.workspace(inputs.len() / t);
+        let mut stats = Vec::new();
+        self.distill_pass(&mut ws, &ids, false, 1.0, Some(&mut stats));
+        self.workspace = Some(ws);
+        stats
     }
 
     /// Final hidden states (the head input: after the final layer norm if the model has one) of `inputs`
@@ -1185,7 +1241,7 @@ impl<B: Backend> Model<B> {
     /// layer the Hedgehog weights of the same queries and keys, their KL divergence from the softmax weights and,
     /// with `backward`, `grad_scale * d(mean KL)` added to the gradients of the feature maps (nothing else).
     /// Returns the mean KL divergence per attention row (over layers, heads and positions).
-    fn distill_pass(&mut self, ws: &mut Workspace<B>, inputs: &B::Ids, backward: bool, grad_scale: f32) -> f64 {
+    fn distill_pass(&mut self, ws: &mut Workspace<B>, inputs: &B::Ids, backward: bool, grad_scale: f32, mut report: Option<&mut Vec<HeadDistillStats>>) -> f64 {
         let c = self.config.clone();
         assert!(c.hedgehog, "distillation needs a model with hedgehog feature maps");
         let (rows, batch, w, t, heads) = (ws.rows, ws.batch, c.width, c.seq_len, c.heads);
@@ -1206,6 +1262,17 @@ impl<B: Backend> Model<B> {
                 Self::hedgehog_scores(b, &c, blk, rows, batch, &a.qh, &a.kh, &mut ws.hu, &mut a.phq, &mut a.phk, &mut ws.hprobs);
                 b.normalize_window(&mut ws.hprobs, batch * heads, t, c.window, HEDGEHOG_EPS, &mut a.hsum);
                 loss += b.attention_distill(&a.probs, &ws.hprobs, batch * heads, t, c.window, scale, &mut ws.d_probs);
+                if let Some(stats) = report.as_deref_mut() {
+                    let mut layer: Vec<HeadDistillStats> = (0..heads).map(|head| HeadDistillStats { layer: i, head, ..Default::default() }).collect();
+                    add_head_stats(&b.download(&a.probs), &b.download(&ws.hprobs), batch, heads, t, c.window, &mut layer);
+                    let rows = (batch * t) as f64;
+                    for st in &mut layer {
+                        for v in [&mut st.kl, &mut st.teacher_entropy, &mut st.student_entropy, &mut st.teacher_max, &mut st.student_max, &mut st.teacher_distance, &mut st.student_distance] {
+                            *v /= rows;
+                        }
+                    }
+                    stats.extend(layer);
+                }
                 if backward {
                     b.normalize_window_backward(&ws.hprobs, &a.hsum, &mut ws.d_probs, batch * heads, t, c.window);
                     let bufs = HedgehogGrads { d_phq: &mut ws.d_phq, d_phk: &mut ws.d_phk, d_hu: &mut ws.d_hu, block_grad: &mut self.block_grad, grads: &mut self.grads, d_qh: &mut ws.d_qh, d_kh: &mut ws.d_kh };

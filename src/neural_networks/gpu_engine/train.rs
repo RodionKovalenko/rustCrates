@@ -165,6 +165,20 @@ fn windows(tokens: &[u16], starts: &[usize], len: usize) -> Vec<u32> {
     starts.iter().flat_map(|&s| tokens[s..s + len].iter().map(|&t| t as u32)).collect()
 }
 
+/// Prints the distillation diagnostics per attention layer and head on the first `count` validation windows.
+pub fn print_distill_report<B: Backend>(model: &mut Model<B>, val: &[u16], count: usize, label: &str) {
+    let len = model.config.seq_len + 1;
+    let starts: Vec<usize> = (0..count.min(val.len() / len)).map(|i| i * len).collect();
+    let stats = model.distill_report(&windows(val, &starts, len));
+    println!("Distillation per head ({label}, {} windows): layer head | KL | entropy teacher student | max weight teacher student | mean distance teacher student", starts.len());
+    for s in &stats {
+        println!(
+            "  HEAD L{:02} H{} | KL {:.3} | H {:.2} {:.2} | max {:.3} {:.3} | dist {:6.1} {:6.1}",
+            s.layer, s.head, s.kl, s.teacher_entropy, s.student_entropy, s.teacher_max, s.student_max, s.teacher_distance, s.student_distance
+        );
+    }
+}
+
 /// Mean loss over fixed, non-overlapping validation windows.
 pub fn validation_loss<B: Backend>(model: &mut Model<B>, val: &[u16], micro_batch: usize, windows_count: usize) -> f64 {
     let len = model.config.seq_len + 1;
@@ -263,6 +277,9 @@ pub fn pretrain<B: Backend>(backend: B, settings: &EngineTrainSettings) -> Resul
         }
         file(&settings.checkpoint, if model.distill { ".distill.csv" } else { ".history.csv" })
     })?;
+    if model.distill {
+        print_distill_report(&mut model, &val, 8, "before");
+    }
     let (mut loss_sum, mut loss_count, mut window_started) = (0.0, 0usize, Instant::now());
     let (mut norm_sum, mut norm_max, mut skipped) = (0.0f64, 0.0f64, 0usize);
     let mut clean_steps = 0usize;
@@ -354,6 +371,9 @@ pub fn pretrain<B: Backend>(backend: B, settings: &EngineTrainSettings) -> Resul
             println!("Time limit of {:.1} h reached at step {}.", settings.max_hours.unwrap_or(0.0), state.step);
             break;
         }
+    }
+    if model.distill {
+        print_distill_report(&mut model, &val, 8, "after");
     }
     println!("done: best validation loss {:?}", state.best_val_loss);
     Ok(())
