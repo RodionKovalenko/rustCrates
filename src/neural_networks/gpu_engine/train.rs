@@ -16,7 +16,7 @@ use std::time::Instant;
 use rand::{seq::SliceRandom, SeedableRng};
 use serde::{Deserialize, Serialize};
 
-use super::backend::Backend;
+use super::backend::{Backend, IGNORE_TARGET};
 use super::model::{transfer_parameters, EngineConfig, Model};
 
 pub const CHECKPOINT: &str = "STORAGE/engine_lm";
@@ -191,6 +191,40 @@ pub fn validation_loss<B: Backend>(model: &mut Model<B>, val: &[u16], micro_batc
         count += starts.len();
     }
     total / count as f64
+}
+
+/// Mean validation loss per position range: ranges [0, 256), [256, 512), [512, 1024), ... (doubling, the last ends
+/// at seq_len). Shows whether a model uses context beyond its attention window: positions far into the window can
+/// only profit from what lies further back. Positions outside a range are ignored targets (one forward per range).
+pub fn validation_by_position<B: Backend>(model: &mut Model<B>, val: &[u16], micro_batch: usize, windows_count: usize) -> Vec<(usize, usize, f64)> {
+    let t = model.config.seq_len;
+    let len = t + 1;
+    let n = windows_count.min(val.len() / len);
+    assert!(n > 0, "validation shard shorter than one window");
+    let mut ranges = vec![(0, t.min(256))];
+    while ranges.last().unwrap().1 < t {
+        let end = ranges.last().unwrap().1;
+        ranges.push((end, (end * 2).min(t)));
+    }
+    ranges
+        .into_iter()
+        .map(|(lo, hi)| {
+            let (mut total, mut count) = (0.0, 0usize);
+            for chunk in (0..n).collect::<Vec<_>>().chunks(micro_batch.max(1)) {
+                let starts: Vec<usize> = chunk.iter().map(|i| i * len).collect();
+                let ids = windows(val, &starts, len);
+                let (mut inputs, mut targets) = (Vec::with_capacity(chunk.len() * t), Vec::with_capacity(chunk.len() * t));
+                for wdw in ids.chunks(len) {
+                    inputs.extend_from_slice(&wdw[..t]);
+                    targets.extend(wdw[1..].iter().enumerate().map(|(i, &id)| if (lo..hi).contains(&i) { id } else { IGNORE_TARGET }));
+                }
+                let counted = chunk.len() * (hi - lo);
+                total += model.forward_backward_targets(&inputs, &targets, false, 1.0) * counted as f64;
+                count += counted;
+            }
+            (lo, hi, total / count as f64)
+        })
+        .collect()
 }
 
 pub fn pretrain<B: Backend>(backend: B, settings: &EngineTrainSettings) -> Result<(), Box<dyn std::error::Error>> {
@@ -374,6 +408,10 @@ pub fn pretrain<B: Backend>(backend: B, settings: &EngineTrainSettings) -> Resul
     }
     if model.distill {
         print_distill_report(&mut model, &val, 8, "after");
+    } else {
+        let ranges = validation_by_position(&mut model, &val, micro, settings.eval_batches * settings.batch_size);
+        let text: Vec<String> = ranges.iter().map(|(lo, hi, loss)| format!("{lo}-{hi}: {loss:.4}")).collect();
+        println!("step {}: VALIDATION LOSS BY POSITION (window {}, seq_len {}) | {}", state.step, model.config.window, model.config.seq_len, text.join(" | "));
     }
     println!("done: best validation loss {:?}", state.best_val_loss);
     Ok(())

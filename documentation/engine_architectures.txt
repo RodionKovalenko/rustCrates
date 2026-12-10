@@ -814,6 +814,17 @@ Reihenfolge (Absprache): erst einen Ersatz für Attention finden, dann die Torus
   weiten Heads tragen messbar bei. Der Band-Kernel allein reicht also nicht; gesucht ist exakter Fernabruf
   unterhalb von O(T²) (Vorschlag HWG: lokales Fenster + dyadische Blockzusammenfassungen + Zoom auf die besten Blöcke).
 
+12e. Langer Kontext für das Bayes-Modell (Runde 9, 10.12.2026, auf Wunsch des Nutzers)
+  Ziel: den Vorteil der Bayes-Rekurrenz nutzen – ihr Zustand trägt Information beliebig weit, Attention nur so weit
+  wie ihr Fenster. Bisher war seq_len = Fenster = 512, der Vorteil konnte sich also nie zeigen.
+  Versuch: seq_len 2048, Attention-Fenster bleibt 512, gleiche Tokens pro Schritt (Batch 4 x 2048 = 8192):
+    A  herm-wo-all-wav-hybrid  (6 Attention + 6 Wavelet; nichts sieht direkt weiter als 512)
+    B  bayes-triple            (4 Attention + 4 Wavelet + 4 Bayes; Bayes sieht die ganzen 2048)
+  Messung: neben dem Validierungsverlust der Verlust nach Position im Fenster (0–256 | 256–512 | 512–1024 |
+  1024–2048, Funktion validation_by_position, am Ende des Laufs). Nutzt B den weiten Kontext, sinkt sein Verlust an
+  späten Positionen (1024–2048) stärker unter den an frühen als bei A. Neu: Umgebungsvariable SEQ_LEN (neues Modell)
+  und Parameter SEQ_LEN im Notebook ablation_engine.
+
 12c. Torus-Ausgabe (vom Nutzer gewünscht, Bau nach 12b)
   - Jedes Token v bekommt 3 Koordinaten (k1, k2, k3), je eine von 37 Stellungen auf einem Kreis (37³ = 50.653
     ≥ 50.282). Drei kleine Ausgabeschichten liefern je eine komplexe Zahl z_d.

@@ -258,6 +258,15 @@ fn engine_pretrain_command(args: &[String]) -> Result<(), Box<dyn std::error::Er
     if let Some(window) = args.get(7).filter(|w| w.as_str() != "-") {
         settings.config.window = window.parse()?;
     }
+    // SEQ_LEN: training length of a new model (default 512); the attention window stays as set above, so a longer
+    // sequence gives the mixers (wavelet, Bayes) context beyond the attention window.
+    if let Some(seq_len) = std::env::var("SEQ_LEN").ok().filter(|s| !s.is_empty() && s != "-") {
+        if settings.resume {
+            println!("SEQ_LEN ignored when resuming (the checkpoint keeps its length)");
+        } else {
+            settings.config.seq_len = seq_len.parse()?;
+        }
+    }
     if !settings.resume {
         println!("Architecture of a new model: {:?}", settings.config);
     }

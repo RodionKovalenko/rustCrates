@@ -1177,3 +1177,16 @@ fn gpu_check_models_have_workspaces_of_the_gpu_size() {
         assert!(m.forward_backward(&ids, true, 1.0).is_finite(), "{arch}");
     }
 }
+
+#[test]
+fn validation_by_position_splits_the_validation_loss_into_doubling_ranges() {
+    let config = EngineConfig { seq_len: 600, window: 64, ..tiny() };
+    let mut model = Model::new(CpuBackend, config.clone(), 5);
+    let val: Vec<u16> = windows(&config, 3, 11).into_iter().map(|id| id as u16).collect();
+    let ranges = super::train::validation_by_position(&mut model, &val, 2, 3);
+    let bounds: Vec<(usize, usize)> = ranges.iter().map(|&(lo, hi, _)| (lo, hi)).collect();
+    assert_eq!(bounds, vec![(0, 256), (256, 512), (512, 600)]);
+    let weighted: f64 = ranges.iter().map(|&(lo, hi, loss)| loss * (hi - lo) as f64).sum::<f64>() / 600.0;
+    let total = super::train::validation_loss(&mut model, &val, 2, 3);
+    assert!((weighted - total).abs() < 1e-5, "ranges {weighted} vs whole {total}");
+}
