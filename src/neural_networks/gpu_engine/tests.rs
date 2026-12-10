@@ -359,7 +359,7 @@ fn old_checkpoint_configs_load_as_the_rm_architecture() {
     let german = EngineConfig { tokenizer: "src/neural_networks/tokenizers/german_bpe_32k.json".into(), vocab_size: 32000, ..EngineConfig::default() };
     assert_eq!(serde_json::from_str::<EngineConfig>(&serde_json::to_string(&german).unwrap()).unwrap(), german);
     assert!(Layout::new(&config).final_norm.is_none());
-    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "herm-wo-all-wav-hybrid2-qk-sel", "herm-wo-all-wav-hybrid-hh", "bayes-hybrid", "bayes-2attn", "bayes-noattn", "real"] {
+    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "herm-wo-all-wav-hybrid2-qk-sel", "herm-wo-all-wav-hybrid-hh", "bayes-hybrid", "bayes-2attn", "bayes-noattn", "bayes-triple", "bayes-triple-local", "real"] {
         assert_eq!(EngineConfig::preset(name).unwrap().seq_len, 512);
     }
     // The real control model has about the parameters of the complex one.
@@ -638,6 +638,22 @@ fn bayes_and_factorized_parameters_have_exact_gradients() {
     }
     entries.extend([1, 18].map(|k| ("layer1.bayes.norm.gamma.im".to_string(), k % w)));
     entries.extend([0, 3, 5].map(|k| ("groups.bias".to_string(), k)));
+    assert!(check_entries(&config, &entries, 1e-2) >= 24);
+
+    // Attention, wavelet mixer and Bayes recurrence in turn (layers 0, 1, 2), with a local attention window.
+    let config = EngineConfig { layers: 3, window: 5, bayes_layers: BayesLayers::Triple, ..base.clone() };
+    let layout = super::model::Layout::new(&config);
+    assert!(layout.layers[0].wqkv.is_some() && layout.layers[0].mixer.is_none() && layout.layers[0].bayes.is_none());
+    assert!(layout.layers[1].wqkv.is_none() && layout.layers[1].mixer.is_some() && layout.layers[1].bayes.is_none());
+    assert!(layout.layers[2].wqkv.is_none() && layout.layers[2].mixer.is_none() && layout.layers[2].bayes.is_some());
+    let mut entries: Vec<(String, usize)> = Vec::new();
+    for part in ["re", "im"] {
+        entries.extend([(2, 1), (9, 20), (13, 37)].map(|(r, c)| (format!("layer0.attention.wqkv.{part}"), r * 3 * w + c)));
+        entries.extend([(1, 3), (7, 2 * w - 1)].map(|(r, c)| (format!("layer1.mixer.wvg.{part}"), r * 2 * w + c)));
+        entries.extend([3, 40, 90].map(|k| (format!("layer1.mixer.taps.{part}"), k)));
+        entries.extend([(1, 2), (6, 9), (11, w + 4)].map(|(row, col)| (format!("layer2.bayes.wtheta.{part}"), row * 2 * w + col)));
+    }
+    entries.extend([0, 5, 8].map(|c| ("layer2.bayes.decay".to_string(), c)));
     assert!(check_entries(&config, &entries, 1e-2) >= 24);
 }
 
@@ -1144,7 +1160,7 @@ fn german_tokenizer_loads_in_rust_and_round_trips() {
 #[test]
 #[ignore]
 fn print_preset_parameter_counts() {
-    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "herm-wo-all-wav-hybrid2-qk-sel", "herm-wo-all-wav-hybrid-hh", "bayes-hybrid", "bayes-2attn", "bayes-noattn", "real"] {
+    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "herm-wo-all-wav-hybrid2-qk-sel", "herm-wo-all-wav-hybrid-hh", "bayes-hybrid", "bayes-2attn", "bayes-noattn", "bayes-triple", "bayes-triple-local", "real"] {
         let (total, layers) = Layout::new(&EngineConfig::preset(name).unwrap()).parameter_counts();
         println!("PRESET {name}: {:.1} M total, {:.1} M in the layers", total as f64 / 1e6, layers as f64 / 1e6);
     }
@@ -1154,7 +1170,7 @@ fn print_preset_parameter_counts() {
 #[cfg(feature = "gpu-engine")]
 #[test]
 fn gpu_check_models_have_workspaces_of_the_gpu_size() {
-    for arch in ["bayes-hybrid", "bayes-2attn", "bayes-noattn", "herm-wo-all-wav-hybrid-hh"] {
+    for arch in ["bayes-hybrid", "bayes-2attn", "bayes-noattn", "bayes-triple", "bayes-triple-local", "herm-wo-all-wav-hybrid-hh"] {
         let c = super::check::small_config(&EngineConfig::preset(arch).unwrap());
         let mut m = Model::new(CpuBackend, c.clone(), 3);
         let ids: Vec<u32> = (0..3 * (c.seq_len + 1)).map(|i| (i * 7 % c.vocab_size) as u32).collect();

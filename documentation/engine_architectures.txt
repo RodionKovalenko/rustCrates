@@ -778,6 +778,16 @@ Reihenfolge (Absprache): erst einen Ersatz für Attention finden, dann die Torus
   wenig Dynamik für scharfe Gewichte. Folgerung: Hybrid – Softmax in den spitzen tiefen Schichten behalten,
   Hedgehog in den breiten frühen; oder φ mit mehr Dynamik (Temperatur, mehr Merkmale) nur für die tiefen Schichten.
 
+12d. Kombination Attention + Wavelet + Bayes (Runde 8, 10.12.2026, auf Wunsch des Nutzers)
+  Presets bayes-triple / bayes-triple-local (Schichtmuster BayesLayers::Triple): die drei Mischer im Wechsel,
+  jede Schicht mit eigenem FFN – Schicht l % 3 == 0 Attention (Softmax), 1 Wavelet-Mischer, 2 Bayes-Rekurrenz;
+  bei 12 Schichten je 4. bayes-triple-local: Attention-Fenster 64 statt 512.
+  Begründung: Die Diagnose (12b) zeigt, dass die spitzen Heads nah schauen (mittlerer Abstand 5–35 Positionen),
+  die breiten weit. Hypothese: Softmax wird nur lokal gebraucht (scharfe Muster), die Reichweite liefern Wavelet
+  und Bayes (linear in der Länge). Literatur: Griffin (arXiv 2402.19427, lokale Attention + lineare Rekurrenz),
+  Samba (arXiv 2406.07522, Mamba + Sliding-Window-Attention). Hält bayes-triple-local die Qualität, ist der nächste
+  Schritt ein Band-Kernel (nur |i − j| ≤ 64 rechnen, O(T·W) statt O(T²)) und ein längerer Kontext.
+
 12c. Torus-Ausgabe (vom Nutzer gewünscht, Bau nach 12b)
   - Jedes Token v bekommt 3 Koordinaten (k1, k2, k3), je eine von 37 Stellungen auf einem Kreis (37³ = 50.653
     ≥ 50.282). Drei kleine Ausgabeschichten liefern je eine komplexe Zahl z_d.

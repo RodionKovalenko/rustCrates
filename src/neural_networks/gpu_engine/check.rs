@@ -10,7 +10,7 @@ use super::model::{BayesLayers, EngineConfig, Model, WaveletMixer};
 /// A small model of the same architecture as `c` (all flags kept; enough layers for every layer kind).
 pub fn small_config(c: &EngineConfig) -> EngineConfig {
     // Enough layers for every layer kind: hybrid2 needs 3, two attention layers of L need L = 4 (Bayes in 0 and 2).
-    let layers = if c.bayes_layers == BayesLayers::TwoAttention { 4 } else if c.wavelet_mixer == WaveletMixer::Hybrid2 { 3 } else { 2 };
+    let layers = if c.bayes_layers == BayesLayers::TwoAttention { 4 } else if c.wavelet_mixer == WaveletMixer::Hybrid2 || c.bayes_layers == BayesLayers::Triple { 3 } else { 2 };
     let (width, ffn_hidden) = if c.real { (48, 80) } else { (64, 96) };
     EngineConfig { vocab_size: 300, width, heads: 4, ffn_hidden, seq_len: 32, window: c.window.min(32), layers, ..c.clone() }
 }

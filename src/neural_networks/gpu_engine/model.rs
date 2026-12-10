@@ -54,6 +54,9 @@ pub enum BayesLayers {
     TwoAttention,
     /// No attention: Bayes recurrence in every layer.
     NoAttention,
+    /// The three mixers in turn: attention in layers l % 3 == 0, the wavelet mixer in l % 3 == 1, the Bayes
+    /// recurrence in l % 3 == 2 (every layer with its own feed-forward block).
+    Triple,
 }
 
 /// Base of the channel frequencies base^(-j / head_dim) of the value phase (`value_phase`).
@@ -183,6 +186,7 @@ impl EngineConfig {
             BayesLayers::Hybrid => return l % 2 == 0,
             BayesLayers::TwoAttention => return l + 1 == self.layers / 2 || l + 1 == self.layers,
             BayesLayers::NoAttention => return false,
+            BayesLayers::Triple => return l % 3 == 0,
         }
         match self.wavelet_mixer {
             WaveletMixer::Hybrid => l % 2 == 0,
@@ -192,6 +196,9 @@ impl EngineConfig {
     }
 
     pub fn layer_has_mixer(&self, l: usize) -> bool {
+        if self.bayes_layers == BayesLayers::Triple {
+            return l % 3 == 1;
+        }
         match self.wavelet_mixer {
             WaveletMixer::None => false,
             WaveletMixer::Hybrid => l % 2 == 1,
@@ -202,7 +209,11 @@ impl EngineConfig {
 
     /// Whether layer `l` has a Bayes recurrence (every layer without attention when `bayes_layers` is set).
     pub fn layer_has_bayes(&self, l: usize) -> bool {
-        self.bayes_layers != BayesLayers::None && !self.layer_has_attention(l)
+        match self.bayes_layers {
+            BayesLayers::None => false,
+            BayesLayers::Triple => l % 3 == 2,
+            _ => !self.layer_has_attention(l),
+        }
     }
 
     /// Positions per chunk of the Bayes recurrence (the chunks run in parallel on the GPU).
@@ -257,6 +268,10 @@ impl EngineConfig {
             // two attention layers and the factorized output; without attention and with the factorized output.
             "bayes-hybrid" => Some(Self { bayes_layers: BayesLayers::Hybrid, ..Self::preset("herm-wo-all").unwrap() }),
             "bayes-2attn" => Some(Self { bayes_layers: BayesLayers::TwoAttention, factorized_head: true, ..Self::preset("herm-wo-all").unwrap() }),
+            // Round 8: attention, wavelet mixer and Bayes recurrence in turn (4 layers each); with a local attention
+            // window of 64 positions (the sharp heads of the distillation diagnosis attend within ~5-35 positions).
+            "bayes-triple" => Some(Self { bayes_layers: BayesLayers::Triple, ..Self::preset("herm-wo-all").unwrap() }),
+            "bayes-triple-local" => Some(Self { window: 64, ..Self::preset("bayes-triple").unwrap() }),
             "bayes-noattn" => Some(Self { bayes_layers: BayesLayers::NoAttention, factorized_head: true, ..Self::preset("herm-wo-all").unwrap() }),
             // Real transformer with about the parameters of the complex model (21 M in the layers, 63 M in total).
             "real" => Some(Self { width: 384, heads: 6, ffn_hidden: 1024, complex_values: false, real: true, ..Self::default() }),
