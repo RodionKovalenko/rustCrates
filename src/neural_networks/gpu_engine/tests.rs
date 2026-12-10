@@ -7,7 +7,7 @@ use super::{
 };
 
 fn tiny() -> EngineConfig {
-    EngineConfig { vocab_size: 40, width: 32, layers: 2, heads: 2, ffn_hidden: 24, window: 3, seq_len: 8, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: crate::neural_networks::gpu_engine::model::BayesLayers::None, factorized_head: false, real: false, tokenizer: String::new() }
+    EngineConfig { vocab_size: 40, width: 32, layers: 2, heads: 2, ffn_hidden: 24, window: 3, seq_len: 8, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: crate::neural_networks::gpu_engine::model::BayesLayers::None, bayes_delta: false, factorized_head: false, real: false, tokenizer: String::new() }
 }
 
 fn real_tiny(window: usize) -> EngineConfig {
@@ -359,7 +359,7 @@ fn old_checkpoint_configs_load_as_the_rm_architecture() {
     let german = EngineConfig { tokenizer: "src/neural_networks/tokenizers/german_bpe_32k.json".into(), vocab_size: 32000, ..EngineConfig::default() };
     assert_eq!(serde_json::from_str::<EngineConfig>(&serde_json::to_string(&german).unwrap()).unwrap(), german);
     assert!(Layout::new(&config).final_norm.is_none());
-    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "herm-wo-all-wav-hybrid2-qk-sel", "herm-wo-all-wav-hybrid-hh", "bayes-hybrid", "bayes-2attn", "bayes-noattn", "bayes-triple", "bayes-triple-local", "real"] {
+    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "herm-wo-all-wav-hybrid2-qk-sel", "herm-wo-all-wav-hybrid-hh", "bayes-hybrid", "bayes-2attn", "bayes-noattn", "bayes-triple", "bayes-triple-local", "bayes-triple-delta", "real"] {
         assert_eq!(EngineConfig::preset(name).unwrap().seq_len, 512);
     }
     // The real control model has about the parameters of the complex one.
@@ -1058,7 +1058,7 @@ mod cuda_backend {
     /// Loss and every gradient of the CUDA backend against the CPU backend (same parameters, same batch).
     /// `grad_scale` is the loss scale of the GPU pass (as in training with f16 GEMMs); its gradients are divided by it.
     fn compare(precision: Precision, tolerance: f64, grad_scale: f32) {
-        let rm = EngineConfig { vocab_size: 300, width: 64, layers: 2, heads: 4, ffn_hidden: 96, window: 5, seq_len: 32, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: crate::neural_networks::gpu_engine::model::BayesLayers::None, factorized_head: false, real: false, tokenizer: String::new() };
+        let rm = EngineConfig { vocab_size: 300, width: 64, layers: 2, heads: 4, ffn_hidden: 96, window: 5, seq_len: 32, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: crate::neural_networks::gpu_engine::model::BayesLayers::None, bayes_delta: false, factorized_head: false, real: false, tokenizer: String::new() };
         let new = EngineConfig { window: 32, complex_values: true, standard_residual: true, standard_rope: true, ..rm.clone() };
         let real = EngineConfig { width: 48, heads: 4, ffn_hidden: 80, real: true, ..new.clone() };
         let herm_wo = EngineConfig { hermitian_scores: true, attention_output: true, ..new.clone() };
@@ -1160,7 +1160,7 @@ fn german_tokenizer_loads_in_rust_and_round_trips() {
 #[test]
 #[ignore]
 fn print_preset_parameter_counts() {
-    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "herm-wo-all-wav-hybrid2-qk-sel", "herm-wo-all-wav-hybrid-hh", "bayes-hybrid", "bayes-2attn", "bayes-noattn", "bayes-triple", "bayes-triple-local", "real"] {
+    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "herm-wo-all-wav-hybrid2-qk-sel", "herm-wo-all-wav-hybrid-hh", "bayes-hybrid", "bayes-2attn", "bayes-noattn", "bayes-triple", "bayes-triple-local", "bayes-triple-delta", "real"] {
         let (total, layers) = Layout::new(&EngineConfig::preset(name).unwrap()).parameter_counts();
         println!("PRESET {name}: {:.1} M total, {:.1} M in the layers", total as f64 / 1e6, layers as f64 / 1e6);
     }
@@ -1170,7 +1170,7 @@ fn print_preset_parameter_counts() {
 #[cfg(feature = "gpu-engine")]
 #[test]
 fn gpu_check_models_have_workspaces_of_the_gpu_size() {
-    for arch in ["bayes-hybrid", "bayes-2attn", "bayes-noattn", "bayes-triple", "bayes-triple-local", "herm-wo-all-wav-hybrid-hh"] {
+    for arch in ["bayes-hybrid", "bayes-2attn", "bayes-noattn", "bayes-triple", "bayes-triple-local", "bayes-triple-delta", "herm-wo-all-wav-hybrid-hh"] {
         let c = super::check::small_config(&EngineConfig::preset(arch).unwrap());
         let mut m = Model::new(CpuBackend, c.clone(), 3);
         let ids: Vec<u32> = (0..3 * (c.seq_len + 1)).map(|i| (i * 7 % c.vocab_size) as u32).collect();
@@ -1189,4 +1189,58 @@ fn validation_by_position_splits_the_validation_loss_into_doubling_ranges() {
     let weighted: f64 = ranges.iter().map(|&(lo, hi, loss)| loss * (hi - lo) as f64).sum::<f64>() / 600.0;
     let total = super::train::validation_loss(&mut model, &val, 2, 3);
     assert!((weighted - total).abs() < 1e-5, "ranges {weighted} vs whole {total}");
+}
+
+#[test]
+fn delta_rule_overwrites_the_value_at_a_key_and_has_exact_gradients() {
+    use super::backend::{bayes_scratch_len, Backend};
+    use super::model::BayesLayers;
+    // Semantics: one head, |λ| = 1, β = 1. Two writes with the same key: the second value replaces the first, the
+    // readout with that key gives sqrt(hd) v2 (the plain Bayes sum would mix v1 and v2).
+    let (heads, hd, t) = (1, 4, 3);
+    let w = heads * hd;
+    let ld = 4 * w;
+    let mut theta = vec![0.0f32; t * ld];
+    let mut v = vec![0.0f32; t * ld];
+    let key = [0.3f32, -1.2, 2.0, 0.7];
+    for r in 0..t {
+        for m in 0..hd {
+            theta[r * ld + m] = key[m]; // θq = key
+            theta[r * ld + w + m] = key[m]; // θk = key
+        }
+        theta[r * ld + 3 * w] = 30.0; // β = sigmoid(30) = 1
+    }
+    let values = [[1.0f32, 2.0, -1.0, 0.5], [-3.0, 0.25, 4.0, 1.0], [0.0; 4]];
+    for r in 0..2 {
+        for j in 0..hd {
+            v[r * ld + j] = values[r][j];
+            v[r * ld + 2 * w + j] = 0.5 * values[r][j];
+        }
+    }
+    // Third step writes v = 0 with β ~ 0 (no change), so the readout at step 3 shows the memory after two writes.
+    theta[2 * ld + 3 * w] = -30.0;
+    let mut params = vec![0.0f32; 2 * w];
+    params[..w].iter_mut().for_each(|a| *a = 30.0);
+    let mut out = vec![0.0f32; t * ld];
+    let chunk = 16;
+    let mut states = vec![0.0f32; heads * t.div_ceil(chunk) * hd * hd * 2];
+    let mut scratch = vec![0.0f32; bayes_scratch_len(1, heads, hd, t, chunk)];
+    CpuBackend.bayes_delta_scan(&theta, &v, ld, t, t, heads, hd, chunk, &params, 0, &mut out, &mut states, &mut scratch);
+    let scale = (hd as f32).sqrt();
+    for j in 0..hd {
+        assert!((out[2 * ld + j] - scale * values[1][j]).abs() < 1e-4, "re {j}: {} vs {}", out[2 * ld + j], scale * values[1][j]);
+        assert!((out[2 * ld + 2 * w + j] - scale * 0.5 * values[1][j]).abs() < 1e-4, "im {j}");
+    }
+
+    // Gradients: decay, Wθ (q, k and the β columns w + h hd, re and im), Wvg, on a model without attention.
+    let base = EngineConfig { vocab_size: 40, width: 16, layers: 2, heads: 2, ffn_hidden: 12, window: 16, seq_len: 16, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: true, attention_output: true, rms_norm: true, scaled_init: true, tied_head: true, ..tiny() };
+    let w = base.width;
+    let config = EngineConfig { bayes_layers: BayesLayers::NoAttention, bayes_delta: true, ..base };
+    let mut entries: Vec<(String, usize)> = [0, 5, 8, 15].iter().flat_map(|&c| [("layer0.bayes.decay".to_string(), c), ("layer0.bayes.decay".to_string(), w + c)]).collect();
+    for part in ["re", "im"] {
+        entries.extend([(1, 2), (6, 9), (11, w + 4), (14, w + 13), (3, w), (8, w + 8), (12, w + 8)].map(|(row, col)| (format!("layer1.bayes.wtheta.{part}"), row * 2 * w + col)));
+        entries.extend([(2, w), (9, w + 8)].map(|(row, col)| (format!("layer0.bayes.wtheta.{part}"), row * 2 * w + col)));
+        entries.extend([(3, 1), (9, 12)].map(|(row, col)| (format!("layer0.bayes.wvg.{part}"), row * 2 * w + col)));
+    }
+    assert!(check_entries(&config, &entries, 1e-2) >= 24);
 }

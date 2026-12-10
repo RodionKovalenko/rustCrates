@@ -998,3 +998,271 @@ extern "C" __global__ void group_member_grads(const float* d_logits, const float
         atomicAdd(grads + bias + v, g);
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Bayes recurrence with the delta rule (see Backend::bayes_delta_scan). The value columns j of the state are
+// independent (u_j, e_j and the readout N_j only touch column j), so one block per (sequence, head) walks the
+// sequence step by step with 16 lanes per column: lane l holds the rows m = l, l + 16, l + 32, l + 48 of column
+// j = threadIdx / 16 in registers (blockDim = 16 hd, hd even and <= 64). Sums over m are 16-lane shuffles; no
+// shared memory in the forward pass. Linear in the sequence length, any length.
+// ---------------------------------------------------------------------------------------------------------------
+
+#define DELTA_ROWS 4
+#define DELTA_ST(bh, c, m, j) (((((bh) * chunks + (c)) * hd + (m)) * hd + (j)) * 2)
+#define DELTA_SCR(bh, i, m, j) (((((bh) * chunk + (i)) * hd + (m)) * hd + (j)) * 2)
+
+__device__ __forceinline__ float delta_sum16(float x) {
+    for (int o = 8; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffff, x, o, 16);
+    return x;
+}
+
+__device__ __forceinline__ float delta_sigmoid(float x) { return 1.0f / (1.0f + __expf(-x)); }
+
+extern "C" __global__ void bayes_delta_fwd(const float* theta, const float* v, i64 ld, i64 seq_len, i64 heads, i64 hd, i64 chunk, const float* params, i64 decay_off, float* out, float* states) {
+    const i64 bh = blockIdx.x, s = bh / heads, h = bh % heads, w = heads * hd, chunks = (seq_len + chunk - 1) / chunk;
+    const int j = threadIdx.x >> 4, lane = threadIdx.x & 15;
+    const bool col = j < hd;
+    const float norm = rsqrtf((float)hd);
+    float lr[DELTA_ROWS], li[DELTA_ROWS], sr[DELTA_ROWS], si[DELTA_ROWS], kr[DELTA_ROWS], ki[DELTA_ROWS];
+    for (int k = 0; k < DELTA_ROWS; k++) {
+        const i64 m = lane + 16 * k;
+        sr[k] = si[k] = 0.0f;
+        lr[k] = li[k] = 0.0f;
+        if (m < hd) {
+            const i64 c = h * hd + m;
+            const float rad = delta_sigmoid(params[decay_off + c]), ang = params[decay_off + w + c];
+            lr[k] = rad * cosf(ang);
+            li[k] = rad * sinf(ang);
+        }
+    }
+    for (i64 t = 0; t < seq_len; t++) {
+        const i64 r = s * seq_len + t;
+        if (t % chunk == 0 && col) {
+            for (int k = 0; k < DELTA_ROWS; k++) {
+                const i64 m = lane + 16 * k;
+                if (m < hd) {
+                    const i64 o = DELTA_ST(bh, t / chunk, m, j);
+                    states[o] = sr[k];
+                    states[o + 1] = si[k];
+                }
+            }
+        }
+        const float beta = delta_sigmoid(theta[r * ld + 3 * w + h * hd]);
+        float ur = 0.0f, ui = 0.0f;
+        for (int k = 0; k < DELTA_ROWS; k++) {
+            const i64 m = lane + 16 * k;
+            kr[k] = ki[k] = 0.0f;
+            if (m < hd) {
+                float sn, cs;
+                sincosf(theta[r * ld + w + h * hd + m], &sn, &cs);
+                kr[k] = cs * norm;
+                ki[k] = sn * norm;
+                const float pr = lr[k] * sr[k] - li[k] * si[k], pi = lr[k] * si[k] + li[k] * sr[k];
+                sr[k] = pr;
+                si[k] = pi;
+                ur += kr[k] * pr + ki[k] * pi;
+                ui += kr[k] * pi - ki[k] * pr;
+            }
+        }
+        ur = delta_sum16(ur);
+        ui = delta_sum16(ui);
+        const float er = col ? v[r * ld + h * hd + j] - ur : 0.0f, ei = col ? v[r * ld + 2 * w + h * hd + j] - ui : 0.0f;
+        float nr = 0.0f, ni = 0.0f;
+        for (int k = 0; k < DELTA_ROWS; k++) {
+            const i64 m = lane + 16 * k;
+            if (m < hd) {
+                sr[k] += beta * (kr[k] * er - ki[k] * ei);
+                si[k] += beta * (kr[k] * ei + ki[k] * er);
+                float qs, qc;
+                sincosf(theta[r * ld + h * hd + m], &qs, &qc);
+                nr += qc * sr[k] + qs * si[k];
+                ni += qc * si[k] - qs * sr[k];
+            }
+        }
+        nr = delta_sum16(nr);
+        ni = delta_sum16(ni);
+        if (col && lane == 0) {
+            out[r * ld + h * hd + j] = nr;
+            out[r * ld + 2 * w + h * hd + j] = ni;
+        }
+    }
+}
+
+// Backward: chunks from last to first; each chunk recomputes its states from the checkpoint into `scratch`
+// (chunk x hd x hd complex per block), then walks its steps backwards with the adjoint R of the state:
+// R = fut + φq dN^T, w = κ^H R, dv = β w, dβ = Re Σ_j conj(w_j) e_j, dκ = β (R conj(e) − S' conj(w)),
+// G = R − β κ w^T, dλ += G conj(S_{t-1}), fut = conj(λ) G. Sums over the columns j (dθq, dθk, dβ) go through
+// shared memory, the decay gradients are added with atomicAdd (one per block and feature).
+extern "C" __global__ void bayes_delta_bwd(const float* theta, const float* v, i64 ld, i64 seq_len, i64 heads, i64 hd, i64 chunk, const float* params, i64 decay_off, const float* d_out, const float* states, float* scratch, float* d_theta, float* d_v, float* grads) {
+    __shared__ float red_q[64 * 64], red_k[64 * 64], red_b[64];
+    const i64 bh = blockIdx.x, s = bh / heads, h = bh % heads, w = heads * hd, chunks = (seq_len + chunk - 1) / chunk;
+    const int j = threadIdx.x >> 4, lane = threadIdx.x & 15;
+    const bool col = j < hd;
+    const float norm = rsqrtf((float)hd);
+    float lr[DELTA_ROWS], li[DELTA_ROWS], fr[DELTA_ROWS], fi[DELTA_ROWS], gl_r[DELTA_ROWS], gl_i[DELTA_ROWS];
+    float cr[DELTA_ROWS], ci[DELTA_ROWS];
+    for (int k = 0; k < DELTA_ROWS; k++) {
+        const i64 m = lane + 16 * k;
+        lr[k] = li[k] = fr[k] = fi[k] = gl_r[k] = gl_i[k] = 0.0f;
+        if (m < hd) {
+            const i64 c = h * hd + m;
+            const float rad = delta_sigmoid(params[decay_off + c]), ang = params[decay_off + w + c];
+            lr[k] = rad * cosf(ang);
+            li[k] = rad * sinf(ang);
+        }
+    }
+    for (i64 c = chunks - 1; c >= 0; c--) {
+        const i64 t0 = c * chunk, n = min(chunk, seq_len - t0);
+        // Recompute the states of the chunk: S after step i at scratch index i; the checkpoint S_{t0-1} in c*.
+        float sr[DELTA_ROWS], si[DELTA_ROWS];
+        for (int k = 0; k < DELTA_ROWS; k++) {
+            const i64 m = lane + 16 * k;
+            cr[k] = ci[k] = 0.0f;
+            if (m < hd && col) {
+                const i64 o = DELTA_ST(bh, c, m, j);
+                cr[k] = states[o];
+                ci[k] = states[o + 1];
+            }
+            sr[k] = cr[k];
+            si[k] = ci[k];
+        }
+        for (i64 i = 0; i < n; i++) {
+            const i64 r = s * seq_len + t0 + i;
+            const float beta = delta_sigmoid(theta[r * ld + 3 * w + h * hd]);
+            float ur = 0.0f, ui = 0.0f, kr[DELTA_ROWS], ki[DELTA_ROWS];
+            for (int k = 0; k < DELTA_ROWS; k++) {
+                const i64 m = lane + 16 * k;
+                kr[k] = ki[k] = 0.0f;
+                if (m < hd) {
+                    float sn, cs;
+                    sincosf(theta[r * ld + w + h * hd + m], &sn, &cs);
+                    kr[k] = cs * norm;
+                    ki[k] = sn * norm;
+                    const float pr = lr[k] * sr[k] - li[k] * si[k], pi = lr[k] * si[k] + li[k] * sr[k];
+                    sr[k] = pr;
+                    si[k] = pi;
+                    ur += kr[k] * pr + ki[k] * pi;
+                    ui += kr[k] * pi - ki[k] * pr;
+                }
+            }
+            ur = delta_sum16(ur);
+            ui = delta_sum16(ui);
+            const float er = col ? v[r * ld + h * hd + j] - ur : 0.0f, ei = col ? v[r * ld + 2 * w + h * hd + j] - ui : 0.0f;
+            for (int k = 0; k < DELTA_ROWS; k++) {
+                const i64 m = lane + 16 * k;
+                if (m < hd) {
+                    sr[k] += beta * (kr[k] * er - ki[k] * ei);
+                    si[k] += beta * (kr[k] * ei + ki[k] * er);
+                    if (col) {
+                        const i64 o = DELTA_SCR(bh, i, m, j);
+                        scratch[o] = sr[k];
+                        scratch[o + 1] = si[k];
+                    }
+                }
+            }
+        }
+        for (i64 i = n - 1; i >= 0; i--) {
+            const i64 r = s * seq_len + t0 + i;
+            const float beta = delta_sigmoid(theta[r * ld + 3 * w + h * hd]);
+            const float dnr = col ? d_out[r * ld + h * hd + j] : 0.0f, dni = col ? d_out[r * ld + 2 * w + h * hd + j] : 0.0f;
+            float rr[DELTA_ROWS], ri[DELTA_ROWS], pr[DELTA_ROWS], pi[DELTA_ROWS], kr[DELTA_ROWS], ki[DELTA_ROWS], kc[DELTA_ROWS], ks[DELTA_ROWS];
+            float ur = 0.0f, ui = 0.0f, wr = 0.0f, wi = 0.0f;
+            for (int k = 0; k < DELTA_ROWS; k++) {
+                const i64 m = lane + 16 * k;
+                rr[k] = ri[k] = pr[k] = pi[k] = kr[k] = ki[k] = kc[k] = ks[k] = 0.0f;
+                if (m < hd && col) {
+                    float qs, qc;
+                    sincosf(theta[r * ld + h * hd + m], &qs, &qc);
+                    sincosf(theta[r * ld + w + h * hd + m], &ks[k], &kc[k]);
+                    kr[k] = kc[k] * norm;
+                    ki[k] = ks[k] * norm;
+                    // R = fut + φq dN;  dφq = S_t conj(dN) -> dθq contribution of column j
+                    rr[k] = fr[k] + qc * dnr - qs * dni;
+                    ri[k] = fi[k] + qc * dni + qs * dnr;
+                    const i64 o = DELTA_SCR(bh, i, m, j);
+                    const float tr = scratch[o], ti = scratch[o + 1];
+                    const float gr = tr * dnr + ti * dni, gi = ti * dnr - tr * dni;
+                    red_q[j * hd + m] = -gr * qs + gi * qc;
+                    // S' = λ S_{t-1}
+                    float qr_, qi_;
+                    if (i > 0) {
+                        const i64 op = DELTA_SCR(bh, i - 1, m, j);
+                        qr_ = scratch[op];
+                        qi_ = scratch[op + 1];
+                    } else {
+                        qr_ = cr[k];
+                        qi_ = ci[k];
+                    }
+                    pr[k] = qr_;
+                    pi[k] = qi_;
+                    const float sp_r = lr[k] * qr_ - li[k] * qi_, sp_i = lr[k] * qi_ + li[k] * qr_;
+                    ur += kr[k] * sp_r + ki[k] * sp_i;
+                    ui += kr[k] * sp_i - ki[k] * sp_r;
+                    wr += kr[k] * rr[k] + ki[k] * ri[k];
+                    wi += kr[k] * ri[k] - ki[k] * rr[k];
+                }
+            }
+            ur = delta_sum16(ur);
+            ui = delta_sum16(ui);
+            wr = delta_sum16(wr);
+            wi = delta_sum16(wi);
+            const float er = col ? v[r * ld + h * hd + j] - ur : 0.0f, ei = col ? v[r * ld + 2 * w + h * hd + j] - ui : 0.0f;
+            if (col && lane == 0) {
+                d_v[r * ld + h * hd + j] = beta * wr;
+                d_v[r * ld + 2 * w + h * hd + j] = beta * wi;
+                red_b[j] = wr * er + wi * ei;
+            }
+            for (int k = 0; k < DELTA_ROWS; k++) {
+                const i64 m = lane + 16 * k;
+                if (m < hd && col) {
+                    const float sp_r = lr[k] * pr[k] - li[k] * pi[k], sp_i = lr[k] * pi[k] + li[k] * pr[k];
+                    const float gr = beta * (rr[k] * er + ri[k] * ei - (sp_r * wr + sp_i * wi));
+                    const float gi = beta * (ri[k] * er - rr[k] * ei - (sp_i * wr - sp_r * wi));
+                    red_k[j * hd + m] = norm * (-gr * ks[k] + gi * kc[k]);
+                    const float g_r = rr[k] - beta * (kr[k] * wr - ki[k] * wi), g_i = ri[k] - beta * (kr[k] * wi + ki[k] * wr);
+                    gl_r[k] += g_r * pr[k] + g_i * pi[k];
+                    gl_i[k] += g_i * pr[k] - g_r * pi[k];
+                    fr[k] = lr[k] * g_r + li[k] * g_i;
+                    fi[k] = lr[k] * g_i - li[k] * g_r;
+                }
+            }
+            __syncthreads();
+            const int tid = threadIdx.x;
+            if (tid < hd) {
+                float a = 0.0f;
+                for (i64 jj = 0; jj < hd; jj++) a += red_q[jj * hd + tid];
+                d_theta[r * ld + h * hd + tid] = a;
+            } else if (tid < 2 * hd) {
+                float a = 0.0f;
+                for (i64 jj = 0; jj < hd; jj++) a += red_k[jj * hd + tid - hd];
+                d_theta[r * ld + w + h * hd + tid - hd] = a;
+            } else if (tid == 2 * hd) {
+                float a = 0.0f;
+                for (i64 jj = 0; jj < hd; jj++) a += red_b[jj];
+                d_theta[r * ld + 3 * w + h * hd] = a * beta * (1.0f - beta);
+            }
+            __syncthreads();
+        }
+    }
+    // Decay gradients: Σ over the columns, then λ = sigmoid(a) e^{ib} -> da, db.
+    for (int k = 0; k < DELTA_ROWS; k++) {
+        const i64 m = lane + 16 * k;
+        if (m < hd && col) {
+            red_q[j * hd + m] = gl_r[k];
+            red_k[j * hd + m] = gl_i[k];
+        }
+    }
+    __syncthreads();
+    if ((i64)threadIdx.x < hd) {
+        const i64 m = threadIdx.x, c = h * hd + m;
+        float gr = 0.0f, gi = 0.0f;
+        for (i64 jj = 0; jj < hd; jj++) {
+            gr += red_q[jj * hd + m];
+            gi += red_k[jj * hd + m];
+        }
+        const float rad = delta_sigmoid(params[decay_off + c]), ang = params[decay_off + w + c];
+        const float er = cosf(ang), ei = sinf(ang);
+        atomicAdd(grads + decay_off + c, rad * (1.0f - rad) * (gr * er + gi * ei));
+        atomicAdd(grads + decay_off + w + c, rad * (gr * -ei + gi * er));
+    }
+}

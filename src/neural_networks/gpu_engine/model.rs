@@ -137,6 +137,11 @@ pub struct EngineConfig {
     /// Bayes recurrence (`BayesLayers`) in place of attention layers; excludes the wavelet mixer.
     #[serde(default)]
     pub bayes_layers: BayesLayers,
+    /// Bayes layers with the delta rule (Gated DeltaNet style, see `Backend::bayes_delta_scan`): the state is
+    /// overwritten at the (unit) key κ = φk / sqrt(hd) with strength β = sigmoid(Im of the first θk column of the
+    /// head) instead of summed up, so that old associations can be replaced. Same parameters as without.
+    #[serde(default)]
+    pub bayes_delta: bool,
     /// Factorized output: token v = (group a, member b), P(v | x) = P(a | x) · P(b | a, x) with A ≈ B ≈ sqrt(V):
     /// group logits Re<x, G_a> + c_a, member logits Re<x, e_v> + b_v over the members of the group only (needs
     /// `tied_head`).
@@ -153,7 +158,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         // New models: full attention over the sequence, complex values, plain residuals (checkpoints without these
         // fields keep the RM behaviour, see the serde defaults).
-        Self { vocab_size: 50282, width: 256, layers: 12, heads: 4, ffn_hidden: 1024, window: 512, seq_len: 512, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: BayesLayers::None, factorized_head: false, real: false, tokenizer: String::new() }
+        Self { vocab_size: 50282, width: 256, layers: 12, heads: 4, ffn_hidden: 1024, window: 512, seq_len: 512, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: BayesLayers::None, bayes_delta: false, factorized_head: false, real: false, tokenizer: String::new() }
     }
 }
 
@@ -271,6 +276,8 @@ impl EngineConfig {
             // Round 8: attention, wavelet mixer and Bayes recurrence in turn (4 layers each); with a local attention
             // window of 64 positions (the sharp heads of the distillation diagnosis attend within ~5-35 positions).
             "bayes-triple" => Some(Self { bayes_layers: BayesLayers::Triple, ..Self::preset("herm-wo-all").unwrap() }),
+            // Round 10: the Bayes layers of bayes-triple with the delta rule (overwrite instead of sum).
+            "bayes-triple-delta" => Some(Self { bayes_delta: true, ..Self::preset("bayes-triple").unwrap() }),
             "bayes-triple-local" => Some(Self { window: 64, ..Self::preset("bayes-triple").unwrap() }),
             "bayes-noattn" => Some(Self { bayes_layers: BayesLayers::NoAttention, factorized_head: true, ..Self::preset("herm-wo-all").unwrap() }),
             // Real transformer with about the parameters of the complex model (21 M in the layers, 63 M in total).
@@ -1444,7 +1451,11 @@ impl<B: Backend> Model<B> {
             b.gemm(&Gemm::new(rows, 4 * w, 2 * w, false, false), &a.h1, wtheta, &mut a.theta);
             b.gemm(&Gemm::new(rows, 4 * w, 2 * w, false, false), &a.h1, wvg, &mut a.vg);
             b.copy(&a.vg, 0, &mut a.cg, 0, rows * 4 * w);
-            b.bayes_scan(&a.theta, &a.vg, 4 * w, rows, t, heads, hd, c.bayes_chunk(), &self.params, bo.decay, &mut a.cg, &mut a.states, &mut ws.bayes_scratch);
+            if c.bayes_delta {
+                b.bayes_delta_scan(&a.theta, &a.vg, 4 * w, rows, t, heads, hd, c.bayes_chunk(), &self.params, bo.decay, &mut a.cg, &mut a.states, &mut ws.bayes_scratch);
+            } else {
+                b.bayes_scan(&a.theta, &a.vg, 4 * w, rows, t, heads, hd, c.bayes_chunk(), &self.params, bo.decay, &mut a.cg, &mut a.states, &mut ws.bayes_scratch);
+            }
             b.gated(&a.cg, rows, w, &mut a.u);
             b.layer_norm(&a.u, rows, w, NORM_EPSILON, false, &self.params, bo.norm.gamma, bo.norm.beta, &mut a.bnorm, &mut a.bstats);
             b.gemm(&Gemm::new(rows, 2 * w, 2 * w, false, false), &a.bnorm, bwo, &mut a.mix_o);
@@ -1722,7 +1733,11 @@ impl<B: Backend> Model<B> {
                 b.gated_backward(&a.cg, &ws.d_u, rows, w, &mut ws.d_cg);
                 b.copy(&ws.d_cg, 0, &mut ws.d_vg, 0, rows * 4 * w);
                 b.fill(&mut ws.d_theta, 0, rows * 4 * w, 0.0);
-                b.bayes_scan_backward(&a.theta, &a.vg, 4 * w, rows, t, heads, hd, c.bayes_chunk(), &self.params, bo.decay, &ws.d_cg, &a.states, &mut ws.bayes_scratch, &mut ws.d_theta, &mut ws.d_vg, &mut self.grads);
+                if c.bayes_delta {
+                    b.bayes_delta_scan_backward(&a.theta, &a.vg, 4 * w, rows, t, heads, hd, c.bayes_chunk(), &self.params, bo.decay, &ws.d_cg, &a.states, &mut ws.bayes_scratch, &mut ws.d_theta, &mut ws.d_vg, &mut self.grads);
+                } else {
+                    b.bayes_scan_backward(&a.theta, &a.vg, 4 * w, rows, t, heads, hd, c.bayes_chunk(), &self.params, bo.decay, &ws.d_cg, &a.states, &mut ws.bayes_scratch, &mut ws.d_theta, &mut ws.d_vg, &mut self.grads);
+                }
                 Self::linear_backward(b, &a.h1, &ws.d_vg, wvg, bo.wvg, rows, &mut self.block_grad, &mut self.grads, &mut ws.d_mo);
                 Self::linear_backward(b, &a.h1, &ws.d_theta, wtheta, bo.wtheta, rows, &mut self.block_grad, &mut self.grads, &mut ws.d_bh);
                 b.axpy(1.0, &ws.d_bh, &mut ws.d_mo, rows * 2 * w);

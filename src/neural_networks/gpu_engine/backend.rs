@@ -17,11 +17,12 @@ pub const DISTILL_FLOOR: f32 = 1e-6;
 /// Steps between the state checkpoints of the GPU Bayes backward pass (must match BAYES_SUB in kernels.cu).
 pub const BAYES_SUB: usize = 8;
 
-/// Floats of the `scratch` buffer of `bayes_scan` / `bayes_scan_backward`: one chunk-state block (carried states and
+/// Floats of the `scratch` buffer of `bayes_scan` / `bayes_scan_backward` (and the delta-rule variants): one chunk-state block (carried states and
 /// adjoints), the checkpoints every BAYES_SUB steps and the states of one sub-chunk, per (sequence, head, chunk).
 pub fn bayes_scratch_len(seqs: usize, heads: usize, hd: usize, seq_len: usize, chunk: usize) -> usize {
     let block = seqs * heads * seq_len.div_ceil(chunk) * hd * hd * 2;
-    block * (1 + chunk.div_ceil(BAYES_SUB) + BAYES_SUB)
+    // The delta rule (bayes_delta_scan_backward) recomputes the states of one chunk per (sequence, head) instead.
+    (block * (1 + chunk.div_ceil(BAYES_SUB) + BAYES_SUB)).max(seqs * heads * chunk * hd * hd * 2)
 }
 
 pub const IGNORE_TARGET: u32 = u32::MAX;
@@ -284,6 +285,21 @@ pub trait Backend {
     /// `scratch`: `bayes_scratch_len` floats.
     #[allow(clippy::too_many_arguments)]
     fn bayes_scan_backward(&self, theta: &Self::Buf, v: &Self::Buf, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, chunk: usize, params: &Self::Buf, decay_off: usize, d_out: &Self::Buf, states: &Self::Buf, scratch: &mut Self::Buf, d_theta: &mut Self::Buf, d_v: &mut Self::Buf, grads: &mut Self::Buf);
+
+    /// Bayes recurrence with the delta rule (Gated DeltaNet style, complex): as `bayes_scan`, but the state is
+    /// overwritten at the key instead of summed up, with unit keys κ_t = φk_t / sqrt(hd) and a write strength
+    /// β_t = sigmoid(θ[t, 3w + h hd]) (the imaginary part of the first θk column of the head):
+    ///   S' = λ ⊙ S_{t-1},  u_j = Σ_m conj(κ[m]) S'[m, j]  (what the memory holds at κ),
+    ///   S_t[m, j] = S'[m, j] + β κ[m] (v_t[j] − u_j)        (= (I − β κ κ^H) S' + β κ v^T),
+    ///   N_t[j] = Σ_m conj(φq_t[m]) S_t[m, j].
+    /// With β = 1 the value at key κ is replaced. GPU: one sequential scan per sequence and head (the value
+    /// columns are independent), the state at the start of every chunk kept in `states` for the backward pass.
+    #[allow(clippy::too_many_arguments)]
+    fn bayes_delta_scan(&self, theta: &Self::Buf, v: &Self::Buf, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, chunk: usize, params: &Self::Buf, decay_off: usize, out: &mut Self::Buf, states: &mut Self::Buf, scratch: &mut Self::Buf);
+    /// Backward pass of `bayes_delta_scan`: writes dθ (θq, θk and the β column) into `d_theta`, dv into `d_v`, adds
+    /// the decay gradients to `grads`. `scratch`: `bayes_scratch_len` floats.
+    #[allow(clippy::too_many_arguments)]
+    fn bayes_delta_scan_backward(&self, theta: &Self::Buf, v: &Self::Buf, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, chunk: usize, params: &Self::Buf, decay_off: usize, d_out: &Self::Buf, states: &Self::Buf, scratch: &mut Self::Buf, d_theta: &mut Self::Buf, d_v: &mut Self::Buf, grads: &mut Self::Buf);
 
     /// Factorized output, second factor: for rows r < `rows` (x row and group id at row_off + r; logits row r) with
     /// group a = groups[row_off + r] (IGNORE_TARGET: row of zeros),

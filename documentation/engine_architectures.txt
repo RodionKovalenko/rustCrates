@@ -825,6 +825,20 @@ Reihenfolge (Absprache): erst einen Ersatz für Attention finden, dann die Torus
   späten Positionen (1024–2048) stärker unter den an frühen als bei A. Neu: Umgebungsvariable SEQ_LEN (neues Modell)
   und Parameter SEQ_LEN im Notebook ablation_engine.
 
+12f. Delta-Regel in der Bayes-Schicht (Runde 10, gebaut 10.12.2026, auf Wunsch des Nutzers; Preset bayes-triple-delta)
+  Problem: die Bayes-Rekurrenz summiert nur auf (S_t = λ S_{t-1} + φk v^T). Alte Zuordnungen lassen sich nicht
+  ersetzen, der feste Zustand verschmiert – Grund für die Abruf-Lücke (bayes-triple-local +0,08).
+  Delta-Regel (DeltaNet / Gated DeltaNet, ICLR 2025; = Titans mit linearem Gedächtnis und einem Gradientenschritt):
+    κ = φk / sqrt(hd)  (Fourier-Merkmale e^{iθ} haben automatisch Norm 1 – die Stabilitätsbedingung der Delta-Regel)
+    S' = λ ⊙ S_{t-1},  u = κ^H S'  (was das Gedächtnis bei κ hält),  S_t = S' + β κ (v − u)^T
+    β = sigmoid(Im der ersten θk-Spalte des Heads): bisher berechnet, aber ungenutzt – keine neuen Parameter.
+  Mit β = 1 wird der Wert beim Schlüssel κ ersetzt (Test delta_rule_overwrites_the_value_at_a_key...).
+  GPU: Die Wert-Spalten j sind unabhängig, daher ein Block pro (Sequenz, Head) mit 16 Threads pro Spalte, Zustand in
+  Registern, Summen über m per Warp-Shuffle; sequentiell über die Positionen, also linear in der Länge und für jede
+  Länge geeignet. Rückwärts: Zustand am Chunk-Anfang gespeichert, Chunk neu gerechnet, Adjungierte rückwärts.
+  Gradienten auf der CPU gegen finite Differenzen geprüft; GPU-Selbsttest läuft beim ersten Kaggle-Lauf.
+  Nächster Schritt: bayes-triple-delta gegen bayes-triple (beide seq_len 2048, Fenster 512) nach dem Quota-Reset.
+
 12c. Torus-Ausgabe (vom Nutzer gewünscht, Bau nach 12b)
   - Jedes Token v bekommt 3 Koordinaten (k1, k2, k3), je eine von 37 Stellungen auf einem Kreis (37³ = 50.653
     ≥ 50.282). Drei kleine Ausgabeschichten liefern je eine komplexe Zahl z_d.

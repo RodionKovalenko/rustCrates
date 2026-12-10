@@ -64,6 +64,34 @@ fn bayes_step(st: &mut [(f32, f32)], lam: &[(f32, f32)], fk: &[(f32, f32)], v: &
     }
 }
 
+/// One delta-rule step of head h at row r: S' = λ S, u = κ^H S', S = S' + β κ (v − u)^T with κ = φk / sqrt(hd) and
+/// β = sigmoid(θ[r, 3w + h hd]).
+#[allow(clippy::too_many_arguments)]
+fn delta_step(st: &mut [(f32, f32)], lam: &[(f32, f32)], theta: &[f32], v: &[f32], r: usize, ld: usize, w: usize, h: usize, hd: usize) {
+    let norm = 1.0 / (hd as f32).sqrt();
+    let (_, fk) = bayes_features(theta, r, ld, w, h, hd);
+    let beta = sigmoid(theta[r * ld + 3 * w + h * hd]);
+    for (i, s) in st.iter_mut().enumerate() {
+        let ((lr, li), (sr, si)) = (lam[i / hd], *s);
+        *s = (lr * sr - li * si, lr * si + li * sr);
+    }
+    for j in 0..hd {
+        let (mut ur, mut ui) = (0.0f32, 0.0f32);
+        for m in 0..hd {
+            let ((kr, ki), (sr, si)) = (fk[m], st[m * hd + j]);
+            ur += kr * sr + ki * si;
+            ui += kr * si - ki * sr;
+        }
+        let (er, ei) = (v[r * ld + h * hd + j] - norm * ur, v[r * ld + 2 * w + h * hd + j] - norm * ui);
+        for m in 0..hd {
+            let (kr, ki) = fk[m];
+            let s = &mut st[m * hd + j];
+            s.0 += beta * norm * (kr * er - ki * ei);
+            s.1 += beta * norm * (kr * ei + ki * er);
+        }
+    }
+}
+
 /// Complex scale `c_h` of head h (1 without a scale).
 fn head_scale(params: &[f32], scale: Option<usize>, heads: usize, h: usize) -> (f32, f32) {
     scale.map_or((1.0, 0.0), |off| (params[off + h], params[off + heads + h]))
@@ -781,6 +809,163 @@ impl Backend for CpuBackend {
                 let (a, b) = (params[decay_off + c] as f64, params[decay_off + w + c] as f64);
                 let rr = 1.0 / (1.0 + (-a).exp());
                 // λ = r e^{ib}: dL/da = Re(conj(dλ) r(1-r) e^{ib}), dL/db = Re(conj(dλ) i λ)
+                let (er, ei) = (b.cos(), b.sin());
+                grads[decay_off + c] += (rr * (1.0 - rr) * (gr * er + gi * ei)) as f32;
+                grads[decay_off + w + c] += (rr * (gr * -ei + gi * er)) as f32;
+            }
+        }
+    }
+
+    fn bayes_delta_scan(&self, theta: &Vec<f32>, v: &Vec<f32>, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, chunk: usize, params: &Vec<f32>, decay_off: usize, out: &mut Vec<f32>, states: &mut Vec<f32>, _scratch: &mut Vec<f32>) {
+        assert!(states.len() >= rows / seq_len * heads * seq_len.div_ceil(chunk) * hd * hd * 2, "bayes_delta_scan: states too small");
+        let w = heads * hd;
+        let results: Vec<(usize, usize, Vec<(f32, f32)>)> = (0..rows / seq_len * heads)
+            .into_par_iter()
+            .map(|sh| {
+                let (s, h) = (sh / heads, sh % heads);
+                let lam = bayes_decay(params, decay_off, w, h, hd);
+                let mut st = vec![(0.0f32, 0.0f32); hd * hd];
+                let mut res = vec![(0.0f32, 0.0f32); seq_len * hd];
+                for t in 0..seq_len {
+                    let r = s * seq_len + t;
+                    delta_step(&mut st, &lam, theta, v, r, ld, w, h, hd);
+                    let (fq, _) = bayes_features(theta, r, ld, w, h, hd);
+                    for j in 0..hd {
+                        let (mut nr, mut ni) = (0.0f32, 0.0f32);
+                        for m in 0..hd {
+                            let ((qr, qi), (sr, si)) = (fq[m], st[m * hd + j]);
+                            nr += qr * sr + qi * si;
+                            ni += qr * si - qi * sr;
+                        }
+                        res[t * hd + j] = (nr, ni);
+                    }
+                }
+                (s, h, res)
+            })
+            .collect();
+        for (s, h, res) in results {
+            for t in 0..seq_len {
+                let r = s * seq_len + t;
+                for j in 0..hd {
+                    out[r * ld + h * hd + j] = res[t * hd + j].0;
+                    out[r * ld + 2 * w + h * hd + j] = res[t * hd + j].1;
+                }
+            }
+        }
+    }
+
+    fn bayes_delta_scan_backward(&self, theta: &Vec<f32>, v: &Vec<f32>, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, chunk: usize, params: &Vec<f32>, decay_off: usize, d_out: &Vec<f32>, states: &Vec<f32>, scratch: &mut Vec<f32>, d_theta: &mut Vec<f32>, d_v: &mut Vec<f32>, grads: &mut Vec<f32>) {
+        let seqs = rows / seq_len;
+        assert!(scratch.len() >= super::backend::bayes_scratch_len(seqs, heads, hd, seq_len, chunk), "bayes_delta_scan_backward: scratch too small");
+        assert!(states.len() >= seqs * heads * seq_len.div_ceil(chunk) * hd * hd * 2, "bayes_delta_scan_backward: states too small");
+        let w = heads * hd;
+        let norm = 1.0 / (hd as f32).sqrt();
+        // Per sequence and head: dθq, dθk, dβ-column (seq_len x hd, seq_len x hd, seq_len), dv, dλ.
+        type Out = (usize, usize, Vec<f32>, Vec<f32>, Vec<f32>, Vec<(f32, f32)>, Vec<(f64, f64)>);
+        let results: Vec<Out> = (0..seqs * heads)
+            .into_par_iter()
+            .map(|sh| {
+                let (s, h) = (sh / heads, sh % heads);
+                let lam = bayes_decay(params, decay_off, w, h, hd);
+                // All states S_t, recomputed (index t + 1; index 0 is the empty state).
+                let mut all = vec![(0.0f32, 0.0f32); (seq_len + 1) * hd * hd];
+                let mut st = vec![(0.0f32, 0.0f32); hd * hd];
+                for t in 0..seq_len {
+                    delta_step(&mut st, &lam, theta, v, s * seq_len + t, ld, w, h, hd);
+                    all[(t + 1) * hd * hd..(t + 2) * hd * hd].copy_from_slice(&st);
+                }
+                let (mut dq, mut dk, mut dz) = (vec![0.0f32; seq_len * hd], vec![0.0f32; seq_len * hd], vec![0.0f32; seq_len]);
+                let mut dv = vec![(0.0f32, 0.0f32); seq_len * hd];
+                let mut dlam = vec![(0.0f64, 0.0f64); hd];
+                // Adjoint of S_t carried from the later steps (conj(λ) G of step t + 1).
+                let mut fut = vec![(0.0f32, 0.0f32); hd * hd];
+                for t in (0..seq_len).rev() {
+                    let r = s * seq_len + t;
+                    let (fq, fk) = bayes_features(theta, r, ld, w, h, hd);
+                    let kap: Vec<(f32, f32)> = fk.iter().map(|&(a, b)| (a * norm, b * norm)).collect();
+                    let beta = sigmoid(theta[r * ld + 3 * w + h * hd]);
+                    let cur = &all[(t + 1) * hd * hd..(t + 2) * hd * hd];
+                    let prev = &all[t * hd * hd..(t + 1) * hd * hd];
+                    let dn: Vec<(f32, f32)> = (0..hd).map(|j| (d_out[r * ld + h * hd + j], d_out[r * ld + 2 * w + h * hd + j])).collect();
+                    // R = fut + φq dN^T;  dφq[m] = Σ_j S_t[m, j] conj(dN_j)
+                    let mut big_r = fut.clone();
+                    for m in 0..hd {
+                        let (qr, qi) = fq[m];
+                        let (mut gr, mut gi) = (0.0f32, 0.0f32);
+                        for j in 0..hd {
+                            let (nr, ni) = dn[j];
+                            let i = m * hd + j;
+                            big_r[i].0 += qr * nr - qi * ni;
+                            big_r[i].1 += qr * ni + qi * nr;
+                            let (sr, si) = cur[i];
+                            gr += sr * nr + si * ni;
+                            gi += si * nr - sr * ni;
+                        }
+                        dq[t * hd + m] = -gr * qi + gi * qr;
+                    }
+                    // S' = λ S_{t-1}; u = κ^H S'; e = v - u; w = κ^H R.
+                    let sp: Vec<(f32, f32)> = (0..hd * hd).map(|i| { let ((lr, li), (pr, pi)) = (lam[i / hd], prev[i]); (lr * pr - li * pi, lr * pi + li * pr) }).collect();
+                    let mut e = vec![(0.0f32, 0.0f32); hd];
+                    let mut wv = vec![(0.0f32, 0.0f32); hd];
+                    let mut d_beta = 0.0f32;
+                    for j in 0..hd {
+                        let (mut ur, mut ui, mut wr, mut wi) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                        for m in 0..hd {
+                            let (kr, ki) = kap[m];
+                            let ((sr, si), (rr, ri)) = (sp[m * hd + j], big_r[m * hd + j]);
+                            ur += kr * sr + ki * si;
+                            ui += kr * si - ki * sr;
+                            wr += kr * rr + ki * ri;
+                            wi += kr * ri - ki * rr;
+                        }
+                        let (vr, vi) = (v[r * ld + h * hd + j], v[r * ld + 2 * w + h * hd + j]);
+                        e[j] = (vr - ur, vi - ui);
+                        wv[j] = (wr, wi);
+                        // dv = β w, dβ = Re Σ_j conj(w_j) e_j
+                        dv[t * hd + j] = (beta * wr, beta * wi);
+                        d_beta += wr * e[j].0 + wi * e[j].1;
+                    }
+                    dz[t] = d_beta * beta * (1.0 - beta);
+                    for m in 0..hd {
+                        let (kr, ki) = kap[m];
+                        let (lr, li) = lam[m];
+                        let (mut gr, mut gi) = (0.0f32, 0.0f32);
+                        for j in 0..hd {
+                            let i = m * hd + j;
+                            let ((rr, ri), (er, ei), (sr, si), (wr, wi)) = (big_r[i], e[j], sp[i], wv[j]);
+                            // dκ[m] += β (R conj(e) − S' conj(w))
+                            gr += beta * (rr * er + ri * ei - (sr * wr + si * wi));
+                            gi += beta * (ri * er - rr * ei - (si * wr - sr * wi));
+                            // G = R − β κ w;  dλ += G conj(S_{t-1});  fut = conj(λ) G
+                            let gg = (rr - beta * (kr * wr - ki * wi), ri - beta * (kr * wi + ki * wr));
+                            let (pr, pi) = prev[i];
+                            dlam[m].0 += (gg.0 * pr + gg.1 * pi) as f64;
+                            dlam[m].1 += (gg.1 * pr - gg.0 * pi) as f64;
+                            fut[i] = (lr * gg.0 + li * gg.1, lr * gg.1 - li * gg.0);
+                        }
+                        // κ = φk / sqrt(hd): dθk = Re(conj(dφk) i φk)
+                        let (fr, fi) = fk[m];
+                        dk[t * hd + m] = norm * (-gr * fi + gi * fr);
+                    }
+                }
+                (s, h, dq, dk, dz, dv, dlam)
+            })
+            .collect();
+        for (s, h, dq, dk, dz, dv, dlam) in results {
+            for t in 0..seq_len {
+                let r = s * seq_len + t;
+                for m in 0..hd {
+                    d_theta[r * ld + h * hd + m] = dq[t * hd + m];
+                    d_theta[r * ld + w + h * hd + m] = dk[t * hd + m];
+                    d_v[r * ld + h * hd + m] = dv[t * hd + m].0;
+                    d_v[r * ld + 2 * w + h * hd + m] = dv[t * hd + m].1;
+                }
+                d_theta[r * ld + 3 * w + h * hd] = dz[t];
+            }
+            for (m, (gr, gi)) in dlam.into_iter().enumerate() {
+                let c = h * hd + m;
+                let (a, b) = (params[decay_off + c] as f64, params[decay_off + w + c] as f64);
+                let rr = 1.0 / (1.0 + (-a).exp());
                 let (er, ei) = (b.cos(), b.sin());
                 grads[decay_off + c] += (rr * (1.0 - rr) * (gr * er + gi * ei)) as f32;
                 grads[decay_off + w + c] += (rr * (gr * -ei + gi * er)) as f32;
