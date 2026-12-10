@@ -252,7 +252,15 @@ Runde 7 (09./10.12.2026), Hedgehog durch Destillation (Abschnitt 12b), Lehrer = 
   - Fehler in Phase 1 gefunden: die Loss-Skalierung fiel von 16384 auf 1 (übersprungene Schritte), weil
     d_a = −p / (a + 1e−6) bis ~1e6 wird und skaliert in den f16-GEMMs überläuft; bei Skalierung 1 gehen die
     kleinen Gradienten (Norm 0,01) in f16 unter. Die KL stagnierte daher vermutlich zu früh bei 0,59.
-    Abhilfe: Phase 1 in f32 (nur Vorwärtspass, daher günstig); Wiederholung läuft.
+    Abhilfe: Phase 1 in f32 (nur Vorwärtspass, daher günstig).
+  Wiederholung mit Phase 1 in f32 (engine-distill-hh-f32, sonst gleich): KL 0,755 → 0,606 → 0,590 (16.000 Tokens/s),
+    direkt danach 3,263, Nachtraining 500 3,079 | 1000 3,044 | 1500 2,994 | 2000 2,988.
+  Fazit Runde 7: f16 war NICHT die Ursache (KL 0,590 statt 0,594, Kurven gleich bis auf Rauschen am Ende). Die KL
+  bleibt bei ~0,59 stehen, weil φ (eine lineare Abbildung + Softmax pro Head) die Softmax-Gewichte des Lehrers
+  nicht genauer nachbilden kann (Kapazität), nicht wegen der Numerik. Destillation + 2000 Schritte erreicht
+  2,97–2,99: so gut wie bzw. etwas besser als Hedgehog von Grund auf (3,009 nach 9000), aber +0,12–0,14 vom Lehrer.
+  Offene Fragen: KL pro Schicht/Head (welche Muster scheitern, z. B. scharfe Positionsmuster der ersten Schicht),
+  mehr Merkmale bzw. ein kleines MLP für φ, längeres Nachtraining.
 
 Runde 6 (09.12.2026), gelernte Ähnlichkeit statt Softmax (Hedgehog, Abschnitt 12b), LR 6e-4:
   Architektur                 Schritt 1000   1500   3000   4500   6000   7500   9000   Tokens/s
