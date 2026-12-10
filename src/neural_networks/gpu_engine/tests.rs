@@ -7,7 +7,7 @@ use super::{
 };
 
 fn tiny() -> EngineConfig {
-    EngineConfig { vocab_size: 40, width: 32, layers: 2, heads: 2, ffn_hidden: 24, window: 3, seq_len: 8, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: crate::neural_networks::gpu_engine::model::BayesLayers::None, bayes_delta: false, factorized_head: false, real: false, tokenizer: String::new() }
+    EngineConfig { vocab_size: 40, width: 32, layers: 2, heads: 2, ffn_hidden: 24, window: 3, seq_len: 8, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: crate::neural_networks::gpu_engine::model::BayesLayers::None, bayes_delta: false, pyramid_blocks: 0, factorized_head: false, real: false, tokenizer: String::new() }
 }
 
 fn real_tiny(window: usize) -> EngineConfig {
@@ -359,7 +359,7 @@ fn old_checkpoint_configs_load_as_the_rm_architecture() {
     let german = EngineConfig { tokenizer: "src/neural_networks/tokenizers/german_bpe_32k.json".into(), vocab_size: 32000, ..EngineConfig::default() };
     assert_eq!(serde_json::from_str::<EngineConfig>(&serde_json::to_string(&german).unwrap()).unwrap(), german);
     assert!(Layout::new(&config).final_norm.is_none());
-    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "herm-wo-all-wav-hybrid2-qk-sel", "herm-wo-all-wav-hybrid-hh", "bayes-hybrid", "bayes-2attn", "bayes-noattn", "bayes-triple", "bayes-triple-local", "bayes-triple-delta", "real"] {
+    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "herm-wo-all-wav-hybrid2-qk-sel", "herm-wo-all-wav-hybrid-hh", "bayes-hybrid", "bayes-2attn", "bayes-noattn", "bayes-triple", "bayes-triple-local", "bayes-triple-delta", "bayes-triple-pyramid", "real"] {
         assert_eq!(EngineConfig::preset(name).unwrap().seq_len, 512);
     }
     // The real control model has about the parameters of the complex one.
@@ -1058,7 +1058,7 @@ mod cuda_backend {
     /// Loss and every gradient of the CUDA backend against the CPU backend (same parameters, same batch).
     /// `grad_scale` is the loss scale of the GPU pass (as in training with f16 GEMMs); its gradients are divided by it.
     fn compare(precision: Precision, tolerance: f64, grad_scale: f32) {
-        let rm = EngineConfig { vocab_size: 300, width: 64, layers: 2, heads: 4, ffn_hidden: 96, window: 5, seq_len: 32, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: crate::neural_networks::gpu_engine::model::BayesLayers::None, bayes_delta: false, factorized_head: false, real: false, tokenizer: String::new() };
+        let rm = EngineConfig { vocab_size: 300, width: 64, layers: 2, heads: 4, ffn_hidden: 96, window: 5, seq_len: 32, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: crate::neural_networks::gpu_engine::model::BayesLayers::None, bayes_delta: false, pyramid_blocks: 0, factorized_head: false, real: false, tokenizer: String::new() };
         let new = EngineConfig { window: 32, complex_values: true, standard_residual: true, standard_rope: true, ..rm.clone() };
         let real = EngineConfig { width: 48, heads: 4, ffn_hidden: 80, real: true, ..new.clone() };
         let herm_wo = EngineConfig { hermitian_scores: true, attention_output: true, ..new.clone() };
@@ -1160,7 +1160,7 @@ fn german_tokenizer_loads_in_rust_and_round_trips() {
 #[test]
 #[ignore]
 fn print_preset_parameter_counts() {
-    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "herm-wo-all-wav-hybrid2-qk-sel", "herm-wo-all-wav-hybrid-hh", "bayes-hybrid", "bayes-2attn", "bayes-noattn", "bayes-triple", "bayes-triple-local", "bayes-triple-delta", "real"] {
+    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "herm-wo-all-wav-hybrid2-qk-sel", "herm-wo-all-wav-hybrid-hh", "bayes-hybrid", "bayes-2attn", "bayes-noattn", "bayes-triple", "bayes-triple-local", "bayes-triple-delta", "bayes-triple-pyramid", "real"] {
         let (total, layers) = Layout::new(&EngineConfig::preset(name).unwrap()).parameter_counts();
         println!("PRESET {name}: {:.1} M total, {:.1} M in the layers", total as f64 / 1e6, layers as f64 / 1e6);
     }
@@ -1170,7 +1170,7 @@ fn print_preset_parameter_counts() {
 #[cfg(feature = "gpu-engine")]
 #[test]
 fn gpu_check_models_have_workspaces_of_the_gpu_size() {
-    for arch in ["bayes-hybrid", "bayes-2attn", "bayes-noattn", "bayes-triple", "bayes-triple-local", "bayes-triple-delta", "herm-wo-all-wav-hybrid-hh"] {
+    for arch in ["bayes-hybrid", "bayes-2attn", "bayes-noattn", "bayes-triple", "bayes-triple-local", "bayes-triple-delta", "bayes-triple-pyramid", "herm-wo-all-wav-hybrid-hh"] {
         let c = super::check::small_config(&EngineConfig::preset(arch).unwrap());
         let mut m = Model::new(CpuBackend, c.clone(), 3);
         let ids: Vec<u32> = (0..3 * (c.seq_len + 1)).map(|i| (i * 7 % c.vocab_size) as u32).collect();
@@ -1243,4 +1243,56 @@ fn delta_rule_overwrites_the_value_at_a_key_and_has_exact_gradients() {
         entries.extend([(3, 1), (9, 12)].map(|(row, col)| (format!("layer0.bayes.wvg.{part}"), row * 2 * w + col)));
     }
     assert!(check_entries(&config, &entries, 1e-2) >= 24);
+}
+
+#[test]
+fn pyramid_levels_cover_every_past_position_once_with_few_candidates() {
+    use super::backend::pyramid_levels;
+    for (window, blocks) in [(1, 1), (2, 2), (4, 2), (64, 32), (5, 3)] {
+        for t in 0..700 {
+            let mut covered = vec![0u8; t + 1];
+            let levels = pyramid_levels(t, window, blocks);
+            let mut candidates = 0;
+            for (i, &(level, first, count)) in levels.iter().enumerate() {
+                assert_eq!(level, i);
+                let size = 1usize << level;
+                if level > 0 {
+                    assert!(count <= blocks + 1, "t {t}: level {level} has {count} blocks");
+                }
+                candidates += count;
+                for b in first..first + count {
+                    for p in b * size..(b + 1) * size {
+                        covered[p] += 1;
+                    }
+                }
+            }
+            assert!(covered.iter().all(|&c| c == 1), "window {window} blocks {blocks} t {t}: {levels:?}");
+            let bound = window + 1 + (blocks + 1) * (usize::BITS - (t + 1).leading_zeros()) as usize;
+            assert!(candidates <= bound, "t {t}: {candidates} candidates");
+        }
+    }
+}
+
+#[test]
+fn pyramid_attention_is_the_softmax_attention_inside_the_window_and_has_exact_gradients() {
+    use super::model::{transfer_parameters, BayesLayers};
+    let base = EngineConfig { vocab_size: 40, width: 16, layers: 3, heads: 2, ffn_hidden: 12, window: 16, seq_len: 16, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: true, attention_output: true, rms_norm: true, scaled_init: true, tied_head: true, bayes_layers: BayesLayers::Triple, ..tiny() };
+    // Window = sequence: only level 0, so the pyramid attention is the full softmax attention.
+    let full = Model::new(CpuBackend, base.clone(), 3);
+    let pyramid_config = EngineConfig { pyramid_blocks: 2, ..base.clone() };
+    let params = transfer_parameters(&base, &super::backend::Backend::download(&CpuBackend, &full.params), &pyramid_config, 3).unwrap();
+    let mut pyramid = Model::from_parameters(CpuBackend, pyramid_config, &params);
+    let mut full = full;
+    let batch = windows(&base, 2, 9);
+    let (a, b) = (full.forward_backward(&batch, false, 1.0), pyramid.forward_backward(&batch, false, 1.0));
+    assert!((a - b).abs() < 1e-5, "full {a} vs pyramid {b}");
+
+    // Small window and 2 blocks per level: levels up to 3 at seq_len 16. Gradients of Q, K, V columns and the bias.
+    let config = EngineConfig { window: 2, pyramid_blocks: 2, ..base };
+    let w = config.width;
+    let mut entries: Vec<(String, usize)> = (0..4).map(|k| ("layer0.attention.pyramid_bias".to_string(), k)).collect();
+    for part in ["re", "im"] {
+        entries.extend([(1, 2), (5, 9), (9, w + 3), (13, w + 12), (3, 2 * w + 1), (11, 2 * w + 10)].map(|(r, c)| (format!("layer0.attention.wqkv.{part}"), r * 3 * w + c)));
+    }
+    assert!(check_entries(&config, &entries, 1e-2) >= 12);
 }

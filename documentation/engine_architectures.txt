@@ -839,6 +839,25 @@ Reihenfolge (Absprache): erst einen Ersatz für Attention finden, dann die Torus
   Gradienten auf der CPU gegen finite Differenzen geprüft; GPU-Selbsttest läuft beim ersten Kaggle-Lauf.
   Nächster Schritt: bayes-triple-delta gegen bayes-triple (beide seq_len 2048, Fenster 512) nach dem Quota-Reset.
 
+12g. Pyramiden-Attention (Runde 11, gebaut 10.12.2026, Idee mit dem Nutzer entwickelt; Preset bayes-triple-pyramid)
+  Ziel: Attention ohne T x T-Matrix, Parameter unabhängig von der Länge, Kontext später beliebig skalierbar.
+  Aufbau (ersetzt die 4 Attention-Schichten von bayes-triple; q, k, v, RoPE, hermitesche Scores, Wo wie bisher):
+    1. Haar-Pyramide von k und v pro Sequenz und Head: Ebene l, Block b = Mittel der Blöcke 2b und 2b+1 von Ebene
+       l-1 (Blöcke aus 2, 4, 8, ... Token). Nur abgeschlossene Blöcke werden benutzt (kausal).
+    2. Jede Anfrage q_t (pro Token, nicht verkleinert, daher kein Hochrechnen nötig) sieht: die letzten 64 Token
+       einzeln (Ebene 0) und weiter zurück pro Ebene 32 Blöcke (33, wenn die nächste Ebene sonst nicht auf ihrem
+       Raster beginnt). Jede frühere Position genau einmal abgedeckt (Test pyramid_levels_cover...).
+    3. Eine Softmax über alle Kandidaten: score = Re(q conj(k)) / sqrt(2 hd) + bias(Ebene),
+       bias(l) = (ln 2 + a_h) l + c_h [l > 0] (a, c lernbar pro Head, Start 0: ein Block aus 2^l gleichen Token
+       bekommt so dasselbe Gewicht wie die 2^l Token einzeln). Ausgabe Σ p · Wert, dann Wo.
+  Kandidaten pro Token: 64 + 32 · log2(T / 64): T = 2048 -> 224, 65.536 -> 384, 1 Mio -> ~512.
+  Speicher: Pyramiden etwa so groß wie K und V; die T x T-Matrizen entfallen (auch die bisher unnötig angelegten
+  in Schichten ohne Attention).
+  Prüfung: Fenster = Sequenzlänge ergibt exakt die Softmax-Attention (Test), Gradienten gegen finite Differenzen,
+  GPU-Kernel kompilieren; der GPU-Selbsttest prüft Ebenen 1–3 (Fenster 4, 2 Blöcke).
+  Stufe 1b (geplant): gemeinsames kleines Netz f für alle Ebenen, Block = Mittel + f(links, rechts, Ebene).
+  Stufe 2 (geplant): Zoom in die Blöcke mit dem höchsten Gewicht (exakter Fernabruf).
+
 12c. Torus-Ausgabe (vom Nutzer gewünscht, Bau nach 12b)
   - Jedes Token v bekommt 3 Koordinaten (k1, k2, k3), je eine von 37 Stellungen auf einem Kreis (37³ = 50.653
     ≥ 50.282). Drei kleine Ausgabeschichten liefern je eine komplexe Zahl z_d.

@@ -142,6 +142,12 @@ pub struct EngineConfig {
     /// head) instead of summed up, so that old associations can be replaced. Same parameters as without.
     #[serde(default)]
     pub bayes_delta: bool,
+    /// Pyramid attention in place of the full softmax attention (0: off): every query sees the last `window`
+    /// tokens one by one and, further back, about `pyramid_blocks` blocks per level of a Haar pyramid of keys and
+    /// values (blocks of 2, 4, 8, ... tokens), one softmax over all of them (see `Backend::pyramid_attention`).
+    /// Cost per query ~ window + pyramid_blocks log2(T / window); no T x T matrix; no parameters that depend on T.
+    #[serde(default)]
+    pub pyramid_blocks: usize,
     /// Factorized output: token v = (group a, member b), P(v | x) = P(a | x) · P(b | a, x) with A ≈ B ≈ sqrt(V):
     /// group logits Re<x, G_a> + c_a, member logits Re<x, e_v> + b_v over the members of the group only (needs
     /// `tied_head`).
@@ -158,7 +164,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         // New models: full attention over the sequence, complex values, plain residuals (checkpoints without these
         // fields keep the RM behaviour, see the serde defaults).
-        Self { vocab_size: 50282, width: 256, layers: 12, heads: 4, ffn_hidden: 1024, window: 512, seq_len: 512, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: BayesLayers::None, bayes_delta: false, factorized_head: false, real: false, tokenizer: String::new() }
+        Self { vocab_size: 50282, width: 256, layers: 12, heads: 4, ffn_hidden: 1024, window: 512, seq_len: 512, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: BayesLayers::None, bayes_delta: false, pyramid_blocks: 0, factorized_head: false, real: false, tokenizer: String::new() }
     }
 }
 
@@ -278,6 +284,8 @@ impl EngineConfig {
             "bayes-triple" => Some(Self { bayes_layers: BayesLayers::Triple, ..Self::preset("herm-wo-all").unwrap() }),
             // Round 10: the Bayes layers of bayes-triple with the delta rule (overwrite instead of sum).
             "bayes-triple-delta" => Some(Self { bayes_delta: true, ..Self::preset("bayes-triple").unwrap() }),
+            // Round 11: bayes-triple with pyramid attention (64 tokens exact, then 32 blocks per level).
+            "bayes-triple-pyramid" => Some(Self { window: 64, pyramid_blocks: 32, ..Self::preset("bayes-triple").unwrap() }),
             "bayes-triple-local" => Some(Self { window: 64, ..Self::preset("bayes-triple").unwrap() }),
             "bayes-noattn" => Some(Self { bayes_layers: BayesLayers::NoAttention, factorized_head: true, ..Self::preset("herm-wo-all").unwrap() }),
             // Real transformer with about the parameters of the complex model (21 M in the layers, 63 M in total).
@@ -350,6 +358,8 @@ pub struct LayerOffsets {
     pub mixer: Option<MixerOffsets>,
     /// Bayes recurrence of the layer.
     pub bayes: Option<BayesOffsets>,
+    /// Pyramid attention: level bias per head, [a (heads) | c (heads)], bias(l) = (ln 2 + a) l + c [l > 0].
+    pub pyramid_bias: Option<usize>,
     pub ffn_norm: NormOffsets,
     pub w1: ComplexWeight,
     /// Planar bias (re then im).
@@ -464,6 +474,8 @@ impl Layout {
             assert!(!c.value_phase || c.complex_values, "value_phase needs complex_values");
             assert!(!c.selective_mixer || c.wavelet_mixer != WaveletMixer::None, "selective_mixer needs a wavelet mixer");
             let qk_scale = (c.qk_norm && attention).then(|| add(format!("layer{l}.attention.qk_scale"), vec![2, c.heads]));
+            assert!(c.pyramid_blocks == 0 || (c.hermitian_scores && c.complex_values && !c.hedgehog && !c.value_phase), "pyramid attention needs hermitian_scores and complex_values, no hedgehog or value_phase");
+            let pyramid_bias = (c.pyramid_blocks > 0 && attention).then(|| add(format!("layer{l}.attention.pyramid_bias"), vec![2, c.heads]));
             assert!(!c.hedgehog || c.hermitian_scores, "hedgehog needs hermitian_scores");
             let hedgehog: Vec<ComplexWeight> = if c.hedgehog && attention {
                 ["q", "k"].iter().flat_map(|part| (0..c.heads).map(move |h| (part, h))).map(|(part, h)| complex(&mut add, &format!("layer{l}.attention.phi_{part}{h}"), hd, hd)).collect()
@@ -495,7 +507,7 @@ impl Layout {
             let w2 = complex(&mut add, &format!("layer{l}.ffn.w_2"), hf, w);
             let b2 = add(format!("layer{l}.ffn.b_2.re"), vec![w]);
             add(format!("layer{l}.ffn.b_2.im"), vec![w]);
-            layers.push(LayerOffsets { attention_norm, wqkv, ctl_q, ctl_k, wo, qk_scale, hedgehog, mixer, bayes, ffn_norm, w1, b1, w2, b2 });
+            layers.push(LayerOffsets { attention_norm, wqkv, ctl_q, ctl_k, wo, qk_scale, hedgehog, mixer, bayes, pyramid_bias, ffn_norm, w1, b1, w2, b2 });
         }
         let final_norm = c.standard_residual.then(|| norm(&mut add, "final_norm"));
         let (ctl, head) = if c.tied_head { (0, 0) } else { (add("ctl".into(), vec![2 * w, w]), add("head".into(), vec![w, c.vocab_size])) };
@@ -717,6 +729,10 @@ struct LayerActivations<B: Backend> {
     qr: B::Buf,
     kr: B::Buf,
     probs: B::Buf,
+    /// Pyramid attention: key and value pyramids (levels >= 1, head-planar) and the log-sum-exp per row and head.
+    pk: B::Buf,
+    pv: B::Buf,
+    lse: B::Buf,
     /// Hedgehog: φ(q), φ(k) (rows x heads·4hd) and the row sums of φ(q_i)·φ(k_j) over the window (plus eps).
     phq: B::Buf,
     phk: B::Buf,
@@ -825,6 +841,9 @@ struct Workspace<B: Backend> {
     d_cg: B::Buf,
     d_vg: B::Buf,
     d_probs: B::Buf,
+    /// Pyramid attention: gradients of the key and value pyramids.
+    d_pk: B::Buf,
+    d_pv: B::Buf,
     d_qkv: B::Buf,
     d_qr: B::Buf,
     d_kr: B::Buf,
@@ -1006,7 +1025,10 @@ impl<B: Backend> Model<B> {
                 stats_k: z(if c.qk_norm { rows * c.heads } else { 1 }),
                 qr: z(rows * w),
                 kr: z(rows * w),
-                probs: z(batch * c.heads * t * t),
+                probs: z(if c.layer_has_attention(l) && c.pyramid_blocks == 0 { batch * c.heads * t * t } else { 1 }),
+                pk: z(if c.layer_has_attention(l) && c.pyramid_blocks > 0 { rows * 2 * w } else { 1 }),
+                pv: z(if c.layer_has_attention(l) && c.pyramid_blocks > 0 { rows * 2 * w } else { 1 }),
+                lse: z(if c.layer_has_attention(l) && c.pyramid_blocks > 0 { rows * c.heads } else { 1 }),
                 phq: z(if c.hedgehog && c.layer_has_attention(l) { rows * 4 * w } else { 1 }),
                 phk: z(if c.hedgehog && c.layer_has_attention(l) { rows * 4 * w } else { 1 }),
                 hsum: z(if c.hedgehog && c.layer_has_attention(l) { batch * c.heads * t } else { 1 }),
@@ -1053,7 +1075,9 @@ impl<B: Backend> Model<B> {
             d_u: z(if mixer { rows * 2 * w } else { 1 }),
             d_cg: z(if mixer { rows * 4 * w } else { 1 }),
             d_vg: z(if mixer { rows * 4 * w } else { 1 }),
-            d_probs: z(batch * c.heads * t * t),
+            d_probs: z(if c.pyramid_blocks == 0 { batch * c.heads * t * t } else { 1 }),
+            d_pk: z(if c.pyramid_blocks > 0 { rows * 2 * w } else { 1 }),
+            d_pv: z(if c.pyramid_blocks > 0 { rows * 2 * w } else { 1 }),
             d_qkv: z(rows * 6 * w),
             d_qr: z(rows * w),
             d_kr: z(rows * w),
@@ -1380,7 +1404,12 @@ impl<B: Backend> Model<B> {
             }
             // In distillation the attention keeps the softmax (teacher); the Hedgehog weights are computed beside it.
             let hedgehog = c.hedgehog && !self.distill;
-            if hedgehog {
+            if let Some(bias) = lo.pyramid_bias {
+                // Pyramid attention: Haar pyramid of keys and values, one softmax over the candidates of every row.
+                let scale = 1.0 / ((2.0 * hd as f64).sqrt() + 1e-12) as f32;
+                b.pyramid_build(&a.kh, &a.qkv, rows, t, heads, hd, &mut a.pk, &mut a.pv);
+                b.pyramid_attention(&a.qh, &a.kh, &a.qkv, &a.pk, &a.pv, rows, t, heads, hd, c.window, c.pyramid_blocks, &self.params, bias, scale, &mut a.att, &mut a.lse);
+            } else if hedgehog {
                 Self::hedgehog_scores(b, c, blk, rows, batch, &a.qh, &a.kh, &mut ws.hu, &mut a.phq, &mut a.phk, &mut a.probs);
             } else if c.hermitian_scores {
                 // Re(q conj(k)) = [qr | qi] . [kr | ki]: the head-planar rows (2hd per head) directly.
@@ -1401,13 +1430,15 @@ impl<B: Backend> Model<B> {
                     b.gemm(&g, &a.qr, &a.kr, &mut a.probs);
                 }
             }
-            if hedgehog {
+            if lo.pyramid_bias.is_some() {
+                // Output already in att.
+            } else if hedgehog {
                 b.normalize_window(&mut a.probs, batch * heads, t, c.window, HEDGEHOG_EPS, &mut a.hsum);
             } else {
                 b.softmax_window(&mut a.probs, batch * heads, t, c.window);
             }
             let aw = c.attention_width();
-            for s in 0..batch {
+            for s in 0..if lo.pyramid_bias.is_some() { 0 } else { batch } {
                 // Weighted values: Re(V) at columns 2w + h hd of qkv (and Im(V) at 5w + h hd with complex values).
                 for part in 0..aw / w {
                     let g = Gemm::new(t, hd, t, false, false).ld(t, 6 * w, aw).offsets(s * heads * t * t, s * t * 6 * w + 2 * w + part * 3 * w, s * t * aw + part * w).batched(heads, t * t, hd, hd);
@@ -1637,7 +1668,18 @@ impl<B: Backend> Model<B> {
                     b.phase_rotate(&mut ws.d_att, 2 * w, 0, w, rows, t, heads, hd, VALUE_PHASE_BASE, 1.0);
                 }
                 b.fill(&mut ws.d_qkv, 0, rows * 6 * w, 0.0);
-                for s in 0..batch {
+                let pyramid = lo.pyramid_bias;
+                if let Some(bias) = pyramid {
+                    // Pyramid attention: dq written, dk / dv added (level 0 into d_kh / d_qkv, levels >= 1 into the
+                    // pyramid gradients, which are then pushed down to level 0).
+                    let scale = 1.0 / ((2.0 * hd as f64).sqrt() + 1e-12) as f32;
+                    for buf in [&mut ws.d_kh, &mut ws.d_pk, &mut ws.d_pv] {
+                        b.fill(buf, 0, rows * 2 * w, 0.0);
+                    }
+                    b.pyramid_attention_backward(&a.qh, &a.kh, &a.qkv, &a.pk, &a.pv, &a.lse, &ws.d_att, rows, t, heads, hd, c.window, c.pyramid_blocks, &self.params, bias, scale, &mut ws.d_qh, &mut ws.d_kh, &mut ws.d_qkv, &mut ws.d_pk, &mut ws.d_pv, &mut self.grads);
+                    b.pyramid_build_backward(&mut ws.d_pk, &mut ws.d_pv, rows, t, heads, hd, &mut ws.d_kh, &mut ws.d_qkv);
+                }
+                for s in 0..if pyramid.is_some() { 0 } else { batch } {
                     for part in 0..aw / w {
                         // dP = sum over parts of d_att V^T, dV = P^T d_att (V = Re(V), and Im(V) with complex values).
                         let v_off = s * t * 6 * w + 2 * w + part * 3 * w;
@@ -1654,14 +1696,16 @@ impl<B: Backend> Model<B> {
                     // dV = d(rotated V) exp(-i s f).
                     b.phase_rotate(&mut ws.d_qkv, 6 * w, 2 * w, 5 * w, rows, t, heads, hd, VALUE_PHASE_BASE, -1.0);
                 }
-                if c.hedgehog {
+                if pyramid.is_some() {
+                    // d_qh, d_kh written above.
+                } else if c.hedgehog {
                     b.normalize_window_backward(&a.probs, &a.hsum, &mut ws.d_probs, batch * heads, t, c.window);
                     let bufs = HedgehogGrads { d_phq: &mut ws.d_phq, d_phk: &mut ws.d_phk, d_hu: &mut ws.d_hu, block_grad: &mut self.block_grad, grads: &mut self.grads, d_qh: &mut ws.d_qh, d_kh: &mut ws.d_kh };
                     Self::hedgehog_backward(b, &c, &lo, blk, rows, batch, &a.qh, &a.kh, &a.phq, &a.phk, &ws.d_probs, bufs);
                 } else {
                     b.softmax_window_backward(&a.probs, &mut ws.d_probs, batch * heads, t);
                 }
-                if c.hedgehog {
+                if c.hedgehog || pyramid.is_some() {
                     // d_qh, d_kh written above.
                 } else if c.hermitian_scores {
                     // d[qr|qi] = scale dS [kr|ki], d[kr|ki] = scale dS^T [qr|qi] (head-planar).

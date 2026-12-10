@@ -25,6 +25,32 @@ pub fn bayes_scratch_len(seqs: usize, heads: usize, hd: usize, seq_len: usize, c
     (block * (1 + chunk.div_ceil(BAYES_SUB) + BAYES_SUB)).max(seqs * heads * chunk * hd * hd * 2)
 }
 
+/// Pyramid attention: the candidates of the query at position `t` (0-based, keys 0..=t), as (level, first
+/// position, positions) runs: level 0 the last `window` tokens one by one (one more if needed to start on an even
+/// position), then on every level l >= 1 about `blocks` blocks of 2^l positions (one more if needed so that the
+/// next level starts aligned), back to position 0. Every position 0..=t is covered exactly once; only complete
+/// blocks are used. Returns (level, first block index, block count) per level; level 0 counts single tokens.
+pub fn pyramid_levels(t: usize, window: usize, blocks: usize) -> Vec<(usize, usize, usize)> {
+    let end = t + 1;
+    let align_down = |x: usize, a: usize| x / a * a;
+    let lo0 = align_down(end.saturating_sub(window.max(1)), 2);
+    let mut out = vec![(0, lo0, end - lo0)];
+    let (mut lo, mut level) = (lo0, 1);
+    while lo > 0 {
+        let size = 1usize << level;
+        let next = align_down(lo.saturating_sub(blocks.max(1) * size), size * 2);
+        out.push((level, next / size, (lo - next) / size));
+        lo = next;
+        level += 1;
+    }
+    out
+}
+
+/// Rows before level `level` (>= 1) in the per-sequence pyramid buffer: Σ_{i=1}^{level-1} floor(seq_len / 2^i).
+pub fn pyramid_offset(seq_len: usize, level: usize) -> usize {
+    (1..level).map(|i| seq_len >> i).sum()
+}
+
 pub const IGNORE_TARGET: u32 = u32::MAX;
 
 /// Rotary position encoding: angle `position / base^(2i / head_dim)` of pair `i`, clamped to [-1, 1] in the RM model.
@@ -300,6 +326,28 @@ pub trait Backend {
     /// the decay gradients to `grads`. `scratch`: `bayes_scratch_len` floats.
     #[allow(clippy::too_many_arguments)]
     fn bayes_delta_scan_backward(&self, theta: &Self::Buf, v: &Self::Buf, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, chunk: usize, params: &Self::Buf, decay_off: usize, d_out: &Self::Buf, states: &Self::Buf, scratch: &mut Self::Buf, d_theta: &mut Self::Buf, d_v: &mut Self::Buf, grads: &mut Self::Buf);
+
+    /// Pyramid attention, build: the Haar pyramid of keys and values per sequence and head. Level 0 are the keys
+    /// `kh` (head-planar rows: per head [re(hd) | im(hd)]) and the values in `qkv` (re at column 2w + h hd + d, im
+    /// at 5w + h hd + d, row stride 6w); level l >= 1 block b = mean of blocks 2b and 2b + 1 of level l - 1, stored
+    /// head-planar in `pk` / `pv` at row s seq_len + pyramid_offset(seq_len, l) + b (rows x 2w floats each).
+    #[allow(clippy::too_many_arguments)]
+    fn pyramid_build(&self, kh: &Self::Buf, qkv: &Self::Buf, rows: usize, seq_len: usize, heads: usize, hd: usize, pk: &mut Self::Buf, pv: &mut Self::Buf);
+    /// Pyramid attention: for every row (position t) and head, one softmax over the candidates of
+    /// `pyramid_levels(t, window, blocks)`: score = scale Re(q conj(key)) + bias(level), bias(l) = (ln 2 + a_h) l +
+    /// c_h [l > 0] with a = params[bias_off + h], c = params[bias_off + heads + h]; output Σ p value written to
+    /// `att` (rows x 2w: re at h hd + d, im at w + h hd + d). `lse` (rows x heads) keeps the log-sum-exp.
+    #[allow(clippy::too_many_arguments)]
+    fn pyramid_attention(&self, qh: &Self::Buf, kh: &Self::Buf, qkv: &Self::Buf, pk: &Self::Buf, pv: &Self::Buf, rows: usize, seq_len: usize, heads: usize, hd: usize, window: usize, blocks: usize, params: &Self::Buf, bias_off: usize, scale: f32, att: &mut Self::Buf, lse: &mut Self::Buf);
+    /// Backward pass of `pyramid_attention` for `d_att`: writes d_qh, ADDS the key and value gradients to `d_kh`
+    /// (level 0 keys), `d_qkv` (level 0 values, V columns) and `d_pk` / `d_pv` (levels >= 1), adds the bias
+    /// gradients to `grads`. `d_kh`, `d_pk`, `d_pv` and the V columns of `d_qkv` must start at zero.
+    #[allow(clippy::too_many_arguments)]
+    fn pyramid_attention_backward(&self, qh: &Self::Buf, kh: &Self::Buf, qkv: &Self::Buf, pk: &Self::Buf, pv: &Self::Buf, lse: &Self::Buf, d_att: &Self::Buf, rows: usize, seq_len: usize, heads: usize, hd: usize, window: usize, blocks: usize, params: &Self::Buf, bias_off: usize, scale: f32, d_qh: &mut Self::Buf, d_kh: &mut Self::Buf, d_qkv: &mut Self::Buf, d_pk: &mut Self::Buf, d_pv: &mut Self::Buf, grads: &mut Self::Buf);
+    /// Backward pass of `pyramid_build`: pushes the gradients of every level >= 1 down to its two halves (from the top
+    /// level), so that level 0 ends up in `d_kh` and the V columns of `d_qkv` (added). Overwrites `d_pk` / `d_pv`.
+    #[allow(clippy::too_many_arguments)]
+    fn pyramid_build_backward(&self, d_pk: &mut Self::Buf, d_pv: &mut Self::Buf, rows: usize, seq_len: usize, heads: usize, hd: usize, d_kh: &mut Self::Buf, d_qkv: &mut Self::Buf);
 
     /// Factorized output, second factor: for rows r < `rows` (x row and group id at row_off + r; logits row r) with
     /// group a = groups[row_off + r] (IGNORE_TARGET: row of zeros),

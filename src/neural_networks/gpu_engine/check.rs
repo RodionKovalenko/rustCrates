@@ -12,7 +12,9 @@ pub fn small_config(c: &EngineConfig) -> EngineConfig {
     // Enough layers for every layer kind: hybrid2 needs 3, two attention layers of L need L = 4 (Bayes in 0 and 2).
     let layers = if c.bayes_layers == BayesLayers::TwoAttention { 4 } else if c.wavelet_mixer == WaveletMixer::Hybrid2 || c.bayes_layers == BayesLayers::Triple { 3 } else { 2 };
     let (width, ffn_hidden) = if c.real { (48, 80) } else { (64, 96) };
-    EngineConfig { vocab_size: 300, width, heads: 4, ffn_hidden, seq_len: 32, window: c.window.min(32), layers, ..c.clone() }
+    // Pyramid attention: a small window and 2 blocks per level, so that the check reaches levels 1 to 3.
+    let (window, pyramid_blocks) = if c.pyramid_blocks > 0 { (4, 2) } else { (c.window.min(32), 0) };
+    EngineConfig { vocab_size: 300, width, heads: 4, ffn_hidden, seq_len: 32, window, pyramid_blocks, layers, ..c.clone() }
 }
 
 /// Result of a comparison: relative loss difference and the largest relative gradient difference (with its segment).

@@ -1266,3 +1266,220 @@ extern "C" __global__ void bayes_delta_bwd(const float* theta, const float* v, i
         atomicAdd(grads + decay_off + w + c, rad * (gr * -ei + gi * er));
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Pyramid attention (see Backend::pyramid_attention). Levels >= 1 of the Haar pyramid are stored per sequence at
+// row s T + off(l) + b, off(l) = Σ_{i=1}^{l-1} floor(T / 2^i), head-planar (per head [re(hd) | im(hd)], 2w floats).
+// One block per (row, head), 128 threads (4 warps); thread 0 lists the candidates (level, buffer row) in shared
+// memory, a warp per candidate computes its dot product, threads over the 2 hd channels mix the values.
+// ---------------------------------------------------------------------------------------------------------------
+
+#define PYR_MAXC 1024
+#define PYR_THREADS 128
+
+__device__ __forceinline__ i64 pyr_offset(i64 seq_len, int level) {
+    i64 o = 0;
+    for (int i = 1; i < level; i++) o += seq_len >> i;
+    return o;
+}
+
+// Candidates of position t of sequence s (see pyramid_levels in backend.rs); returns their number.
+__device__ int pyr_candidates(i64 seq_len, i64 s, i64 t, i64 window, i64 blocks, int* lvl, i64* row) {
+    int n = 0;
+    const i64 end = t + 1;
+    i64 lo = end > window ? (end - window) / 2 * 2 : 0;
+    for (i64 p = lo; p < end && n < PYR_MAXC; p++) {
+        lvl[n] = 0;
+        row[n++] = s * seq_len + p;
+    }
+    int level = 1;
+    while (lo > 0) {
+        const i64 size = (i64)1 << level;
+        const i64 want = blocks * size;
+        const i64 next = lo > want ? (lo - want) / (2 * size) * (2 * size) : 0;
+        const i64 base = s * seq_len + pyr_offset(seq_len, level);
+        for (i64 b = next / size; b < lo / size && n < PYR_MAXC; b++) {
+            lvl[n] = level;
+            row[n++] = base + b;
+        }
+        lo = next;
+        level++;
+    }
+    return n;
+}
+
+__device__ __forceinline__ float pyr_value(const float* qkv, const float* pv, int level, i64 row, i64 w, i64 h, i64 hd, i64 d) {
+    if (level == 0) return qkv[row * 6 * w + (d < hd ? 2 * w + h * hd + d : 5 * w + h * hd + d - hd)];
+    return pv[row * 2 * w + h * 2 * hd + d];
+}
+
+__device__ __forceinline__ float pyr_warp_sum(float x) {
+    for (int o = 16; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffff, x, o);
+    return x;
+}
+
+// Block (PYR_THREADS) reduction: max (op 1) or sum (op 0); every thread gets the result.
+__device__ float pyr_block_reduce(float x, int op, float* tmp) {
+    for (int o = 16; o > 0; o >>= 1) {
+        const float y = __shfl_xor_sync(0xffffffff, x, o);
+        x = op ? fmaxf(x, y) : x + y;
+    }
+    __syncthreads();
+    if ((threadIdx.x & 31) == 0) tmp[threadIdx.x >> 5] = x;
+    __syncthreads();
+    float r = tmp[0];
+    for (int i = 1; i < PYR_THREADS / 32; i++) r = op ? fmaxf(r, tmp[i]) : r + tmp[i];
+    return r;
+}
+
+extern "C" __global__ void pyramid_build_level(const float* kh, const float* qkv, float* pk, float* pv, i64 seqs, i64 seq_len, i64 heads, i64 hd, i64 level) {
+    const i64 w = heads * hd, n = seq_len >> level, total = seqs * n * 2 * w;
+    for (i64 i = blockIdx.x * (i64)blockDim.x + threadIdx.x; i < total; i += (i64)gridDim.x * blockDim.x) {
+        const i64 x = i % (2 * w), b = (i / (2 * w)) % n, s = i / (2 * w * n);
+        const i64 row = s * seq_len + pyr_offset(seq_len, (int)level) + b;
+        float k0, k1, v0, v1;
+        if (level == 1) {
+            const i64 r0 = s * seq_len + 2 * b, r1 = r0 + 1, h = x / (2 * hd), d = x % (2 * hd);
+            k0 = kh[r0 * 2 * w + x];
+            k1 = kh[r1 * 2 * w + x];
+            v0 = pyr_value(qkv, pv, 0, r0, w, h, hd, d);
+            v1 = pyr_value(qkv, pv, 0, r1, w, h, hd, d);
+        } else {
+            const i64 r0 = s * seq_len + pyr_offset(seq_len, (int)level - 1) + 2 * b, r1 = r0 + 1;
+            k0 = pk[r0 * 2 * w + x];
+            k1 = pk[r1 * 2 * w + x];
+            v0 = pv[r0 * 2 * w + x];
+            v1 = pv[r1 * 2 * w + x];
+        }
+        pk[row * 2 * w + x] = 0.5f * (k0 + k1);
+        pv[row * 2 * w + x] = 0.5f * (v0 + v1);
+    }
+}
+
+extern "C" __global__ void pyramid_build_level_backward(float* d_pk, float* d_pv, float* d_kh, float* d_qkv, i64 seqs, i64 seq_len, i64 heads, i64 hd, i64 level) {
+    const i64 w = heads * hd, n = seq_len >> level, total = seqs * n * 2 * w;
+    for (i64 i = blockIdx.x * (i64)blockDim.x + threadIdx.x; i < total; i += (i64)gridDim.x * blockDim.x) {
+        const i64 x = i % (2 * w), b = (i / (2 * w)) % n, s = i / (2 * w * n);
+        const i64 row = s * seq_len + pyr_offset(seq_len, (int)level) + b;
+        const float gk = 0.5f * d_pk[row * 2 * w + x], gv = 0.5f * d_pv[row * 2 * w + x];
+        for (i64 c = 2 * b; c < 2 * b + 2; c++) {
+            if (level == 1) {
+                const i64 r0 = s * seq_len + c, h = x / (2 * hd), d = x % (2 * hd);
+                d_kh[r0 * 2 * w + x] += gk;
+                d_qkv[r0 * 6 * w + (d < hd ? 2 * w + h * hd + d : 5 * w + h * hd + d - hd)] += gv;
+            } else {
+                const i64 r0 = s * seq_len + pyr_offset(seq_len, (int)level - 1) + c;
+                d_pk[r0 * 2 * w + x] += gk;
+                d_pv[r0 * 2 * w + x] += gv;
+            }
+        }
+    }
+}
+
+extern "C" __global__ void pyramid_attn_fwd(const float* qh, const float* kh, const float* qkv, const float* pk, const float* pv, i64 seq_len, i64 heads, i64 hd, i64 window, i64 blocks, const float* params, i64 bias_off, float scale, float* att, float* lse) {
+    __shared__ int lvl[PYR_MAXC];
+    __shared__ i64 crow[PYR_MAXC];
+    __shared__ float sc[PYR_MAXC];
+    __shared__ float q[128];
+    __shared__ float tmp[32];
+    __shared__ int count;
+    const i64 r = blockIdx.x / heads, h = blockIdx.x % heads, w = heads * hd, s = r / seq_len, t = r % seq_len;
+    if (threadIdx.x == 0) count = pyr_candidates(seq_len, s, t, window, blocks, lvl, crow);
+    for (i64 d = threadIdx.x; d < 2 * hd; d += blockDim.x) q[d] = qh[r * 2 * w + h * 2 * hd + d];
+    __syncthreads();
+    const int n = count, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const float a = params[bias_off + h], cb = params[bias_off + heads + h];
+    for (int c = warp; c < n; c += PYR_THREADS / 32) {
+        const float* key = (lvl[c] == 0 ? kh : pk) + crow[c] * 2 * w + h * 2 * hd;
+        float dot = 0.0f;
+        for (i64 d = lane; d < 2 * hd; d += 32) dot += q[d] * key[d];
+        dot = pyr_warp_sum(dot);
+        if (lane == 0) sc[c] = scale * dot + (0.69314718f + a) * lvl[c] + (lvl[c] > 0 ? cb : 0.0f);
+    }
+    __syncthreads();
+    float m = -3.0e38f;
+    for (int c = threadIdx.x; c < n; c += blockDim.x) m = fmaxf(m, sc[c]);
+    m = pyr_block_reduce(m, 1, tmp);
+    float sum = 0.0f;
+    for (int c = threadIdx.x; c < n; c += blockDim.x) sum += __expf(sc[c] - m);
+    sum = pyr_block_reduce(sum, 0, tmp);
+    __syncthreads();
+    for (int c = threadIdx.x; c < n; c += blockDim.x) sc[c] = __expf(sc[c] - m) / sum;
+    __syncthreads();
+    for (i64 d = threadIdx.x; d < 2 * hd; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int c = 0; c < n; c++) acc += sc[c] * pyr_value(qkv, pv, lvl[c], crow[c], w, h, hd, d);
+        att[r * 2 * w + (d < hd ? h * hd + d : w + h * hd + d - hd)] = acc;
+    }
+    if (threadIdx.x == 0) lse[r * heads + h] = m + logf(sum);
+}
+
+extern "C" __global__ void pyramid_attn_bwd(const float* qh, const float* kh, const float* qkv, const float* pk, const float* pv, const float* lse, const float* d_att, i64 seq_len, i64 heads, i64 hd, i64 window, i64 blocks, const float* params, i64 bias_off, float scale, float* d_qh, float* d_kh, float* d_qkv, float* d_pk, float* d_pv, float* grads) {
+    __shared__ int lvl[PYR_MAXC];
+    __shared__ i64 crow[PYR_MAXC];
+    __shared__ float pr[PYR_MAXC], dp[PYR_MAXC];
+    __shared__ float q[128], dout[128];
+    __shared__ float tmp[32];
+    __shared__ int count;
+    const i64 r = blockIdx.x / heads, h = blockIdx.x % heads, w = heads * hd, s = r / seq_len, t = r % seq_len;
+    if (threadIdx.x == 0) count = pyr_candidates(seq_len, s, t, window, blocks, lvl, crow);
+    for (i64 d = threadIdx.x; d < 2 * hd; d += blockDim.x) {
+        q[d] = qh[r * 2 * w + h * 2 * hd + d];
+        dout[d] = d_att[r * 2 * w + (d < hd ? h * hd + d : w + h * hd + d - hd)];
+    }
+    __syncthreads();
+    const int n = count, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const float a = params[bias_off + h], cb = params[bias_off + heads + h], l = lse[r * heads + h];
+    for (int c = warp; c < n; c += PYR_THREADS / 32) {
+        const float* key = (lvl[c] == 0 ? kh : pk) + crow[c] * 2 * w + h * 2 * hd;
+        float dot = 0.0f, g = 0.0f;
+        for (i64 d = lane; d < 2 * hd; d += 32) {
+            dot += q[d] * key[d];
+            g += dout[d] * pyr_value(qkv, pv, lvl[c], crow[c], w, h, hd, d);
+        }
+        dot = pyr_warp_sum(dot);
+        g = pyr_warp_sum(g);
+        if (lane == 0) {
+            pr[c] = __expf(scale * dot + (0.69314718f + a) * lvl[c] + (lvl[c] > 0 ? cb : 0.0f) - l);
+            dp[c] = g;
+        }
+    }
+    __syncthreads();
+    float mean = 0.0f;
+    for (int c = threadIdx.x; c < n; c += blockDim.x) mean += pr[c] * dp[c];
+    mean = pyr_block_reduce(mean, 0, tmp);
+    __syncthreads();
+    // dp <- ds = p (dp - mean); bias gradients.
+    float ga = 0.0f, gc = 0.0f;
+    for (int c = threadIdx.x; c < n; c += blockDim.x) {
+        const float ds = pr[c] * (dp[c] - mean);
+        dp[c] = ds;
+        ga += ds * lvl[c];
+        gc += lvl[c] > 0 ? ds : 0.0f;
+    }
+    ga = pyr_block_reduce(ga, 0, tmp);
+    gc = pyr_block_reduce(gc, 0, tmp);
+    if (threadIdx.x == 0) {
+        atomicAdd(grads + bias_off + h, ga);
+        atomicAdd(grads + bias_off + heads + h, gc);
+    }
+    __syncthreads();
+    for (i64 d = threadIdx.x; d < 2 * hd; d += blockDim.x) {
+        float acc = 0.0f;
+        for (int c = 0; c < n; c++) acc += dp[c] * ((lvl[c] == 0 ? kh : pk)[crow[c] * 2 * w + h * 2 * hd + d]);
+        d_qh[r * 2 * w + h * 2 * hd + d] = scale * acc;
+    }
+    for (int c = warp; c < n; c += PYR_THREADS / 32) {
+        const float ds = dp[c], p = pr[c];
+        for (i64 d = lane; d < 2 * hd; d += 32) {
+            const i64 x = h * 2 * hd + d;
+            if (lvl[c] == 0) {
+                atomicAdd(d_kh + crow[c] * 2 * w + x, scale * ds * q[d]);
+                atomicAdd(d_qkv + crow[c] * 6 * w + (d < hd ? 2 * w + h * hd + d : 5 * w + h * hd + d - hd), p * dout[d]);
+            } else {
+                atomicAdd(d_pk + crow[c] * 2 * w + x, scale * ds * q[d]);
+                atomicAdd(d_pv + crow[c] * 2 * w + x, p * dout[d]);
+            }
+        }
+    }
+}

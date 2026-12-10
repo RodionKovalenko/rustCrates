@@ -22,7 +22,7 @@ const KERNEL_NAMES: &[&str] = &[
     "layer_norm_backward", "rope_to_heads", "rope_from_heads", "softmax_window", "softmax_window_backward", "normalize_window", "normalize_window_backward", "attention_distill", "hedgehog_features", "hedgehog_features_backward", "attention_residual", "real_part_scaled",
     "gated", "gated_backward", "leaky_residual", "leaky_residual_backward", "cross_entropy", "embed", "embed_backward", "adamw",
     "rms_norm", "rms_norm_backward", "swiglu", "swiglu_backward", "rope_rows", "wavelet_conv", "wavelet_conv_backward_input", "wavelet_conv_backward_taps",
-    "wavelet_conv_backward_gates", "head_norm", "head_norm_backward", "phase_rotate", "bayes_fwd_local", "bayes_fwd_carry", "bayes_fwd_start", "bayes_bwd_local", "bayes_bwd_carry", "bayes_bwd_chunks", "bayes_delta_fwd", "bayes_delta_bwd",
+    "wavelet_conv_backward_gates", "head_norm", "head_norm_backward", "phase_rotate", "bayes_fwd_local", "bayes_fwd_carry", "bayes_fwd_start", "bayes_bwd_local", "bayes_bwd_carry", "bayes_bwd_chunks", "bayes_delta_fwd", "bayes_delta_bwd", "pyramid_build_level", "pyramid_build_level_backward", "pyramid_attn_fwd", "pyramid_attn_bwd",
     "group_member_logits", "group_member_dx", "group_member_grads",
 ];
 
@@ -60,6 +60,12 @@ pub struct CudaBackend {
 fn grid(n: usize) -> LaunchConfig {
     let blocks = n.div_ceil(THREADS as usize).clamp(1, 65_535) as u32;
     LaunchConfig { grid_dim: (blocks, 1, 1), block_dim: (THREADS, 1, 1), shared_mem_bytes: 0 }
+}
+
+/// The pyramid kernels keep up to 1024 candidates and 128 query channels (2 head_dim) in shared memory.
+fn pyramid_check(seq_len: usize, hd: usize, window: usize, blocks: usize) {
+    let levels = (usize::BITS - seq_len.leading_zeros()) as usize;
+    assert!(2 * hd <= 128 && window + 1 + (blocks + 1) * levels <= 1024, "pyramid attention: at most 1024 candidates and head_dim 64");
 }
 
 fn per_row(rows: usize) -> LaunchConfig {
@@ -453,6 +459,41 @@ impl Backend for CudaBackend {
         let blocks = LaunchConfig { grid_dim: (n_bh as u32, 1, 1), block_dim: ((16 * hd) as u32, 1, 1), shared_mem_bytes: 0 };
         let a = [ld, seq_len, heads, hd, chunk, decay_off].map(|x| x as i64);
         unsafe { self.stream.launch_builder(self.f("bayes_delta_bwd")).arg(theta).arg(v).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(params).arg(&a[5]).arg(d_out).arg(states).arg(&mut *scratch).arg(d_theta).arg(d_v).arg(grads).launch(blocks) }.expect("bayes_delta_bwd");
+    }
+
+    fn pyramid_build(&self, kh: &CudaSlice<f32>, qkv: &CudaSlice<f32>, rows: usize, seq_len: usize, heads: usize, hd: usize, pk: &mut CudaSlice<f32>, pv: &mut CudaSlice<f32>) {
+        let seqs = rows / seq_len;
+        let mut level = 1;
+        while seq_len >> level > 0 {
+            let a = [seqs, seq_len, heads, hd, level].map(|x| x as i64);
+            let n = seqs * (seq_len >> level) * 2 * heads * hd;
+            unsafe { self.stream.launch_builder(self.f("pyramid_build_level")).arg(kh).arg(qkv).arg(&mut *pk).arg(&mut *pv).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).launch(grid(n)) }.expect("pyramid_build_level");
+            level += 1;
+        }
+    }
+
+    fn pyramid_attention(&self, qh: &CudaSlice<f32>, kh: &CudaSlice<f32>, qkv: &CudaSlice<f32>, pk: &CudaSlice<f32>, pv: &CudaSlice<f32>, rows: usize, seq_len: usize, heads: usize, hd: usize, window: usize, blocks: usize, params: &CudaSlice<f32>, bias_off: usize, scale: f32, att: &mut CudaSlice<f32>, lse: &mut CudaSlice<f32>) {
+        pyramid_check(seq_len, hd, window, blocks);
+        let cfg = LaunchConfig { grid_dim: ((rows * heads) as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let a = [seq_len, heads, hd, window, blocks, bias_off].map(|x| x as i64);
+        unsafe { self.stream.launch_builder(self.f("pyramid_attn_fwd")).arg(qh).arg(kh).arg(qkv).arg(pk).arg(pv).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(params).arg(&a[5]).arg(&scale).arg(att).arg(lse).launch(cfg) }.expect("pyramid_attn_fwd");
+    }
+
+    fn pyramid_attention_backward(&self, qh: &CudaSlice<f32>, kh: &CudaSlice<f32>, qkv: &CudaSlice<f32>, pk: &CudaSlice<f32>, pv: &CudaSlice<f32>, lse: &CudaSlice<f32>, d_att: &CudaSlice<f32>, rows: usize, seq_len: usize, heads: usize, hd: usize, window: usize, blocks: usize, params: &CudaSlice<f32>, bias_off: usize, scale: f32, d_qh: &mut CudaSlice<f32>, d_kh: &mut CudaSlice<f32>, d_qkv: &mut CudaSlice<f32>, d_pk: &mut CudaSlice<f32>, d_pv: &mut CudaSlice<f32>, grads: &mut CudaSlice<f32>) {
+        pyramid_check(seq_len, hd, window, blocks);
+        let cfg = LaunchConfig { grid_dim: ((rows * heads) as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let a = [seq_len, heads, hd, window, blocks, bias_off].map(|x| x as i64);
+        unsafe { self.stream.launch_builder(self.f("pyramid_attn_bwd")).arg(qh).arg(kh).arg(qkv).arg(pk).arg(pv).arg(lse).arg(d_att).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(params).arg(&a[5]).arg(&scale).arg(d_qh).arg(d_kh).arg(d_qkv).arg(d_pk).arg(d_pv).arg(grads).launch(cfg) }.expect("pyramid_attn_bwd");
+    }
+
+    fn pyramid_build_backward(&self, d_pk: &mut CudaSlice<f32>, d_pv: &mut CudaSlice<f32>, rows: usize, seq_len: usize, heads: usize, hd: usize, d_kh: &mut CudaSlice<f32>, d_qkv: &mut CudaSlice<f32>) {
+        let seqs = rows / seq_len;
+        let top = (1..).take_while(|&l| seq_len >> l > 0).last().unwrap_or(0);
+        for level in (1..=top).rev() {
+            let a = [seqs, seq_len, heads, hd, level].map(|x| x as i64);
+            let n = seqs * (seq_len >> level) * 2 * heads * hd;
+            unsafe { self.stream.launch_builder(self.f("pyramid_build_level_backward")).arg(&mut *d_pk).arg(&mut *d_pv).arg(&mut *d_kh).arg(&mut *d_qkv).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).launch(grid(n)) }.expect("pyramid_build_level_backward");
+        }
     }
 
     fn group_member_logits(&self, x: &CudaSlice<f32>, row_off: usize, rows: usize, w: usize, params: &CudaSlice<f32>, emb_re: usize, emb_im: usize, bias: usize, groups: &CudaSlice<u32>, group: usize, vocab: usize, logits: &mut CudaSlice<f32>) {
