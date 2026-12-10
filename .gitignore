@@ -24,3 +24,4 @@
 # Engine language model (checkpoint from Kaggle) and pretraining token shards (~3.3 GB).
 /STORAGE/engine_lm.*
 /STORAGE/shards/
+__pycache__/
