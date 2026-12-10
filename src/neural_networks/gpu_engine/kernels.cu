@@ -1018,7 +1018,7 @@ __device__ __forceinline__ float delta_sum16(float x) {
 
 __device__ __forceinline__ float delta_sigmoid(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
-extern "C" __global__ void bayes_delta_fwd(const float* theta, const float* v, i64 ld, i64 seq_len, i64 heads, i64 hd, i64 chunk, const float* params, i64 decay_off, float* out, float* states) {
+extern "C" __global__ void __launch_bounds__(1024) bayes_delta_fwd(const float* theta, const float* v, i64 ld, i64 seq_len, i64 heads, i64 hd, i64 chunk, const float* params, i64 decay_off, float* out, float* states) {
     const i64 bh = blockIdx.x, s = bh / heads, h = bh % heads, w = heads * hd, chunks = (seq_len + chunk - 1) / chunk;
     const int j = threadIdx.x >> 4, lane = threadIdx.x & 15;
     const bool col = j < hd;
@@ -1093,7 +1093,7 @@ extern "C" __global__ void bayes_delta_fwd(const float* theta, const float* v, i
 // R = fut + φq dN^T, w = κ^H R, dv = β w, dβ = Re Σ_j conj(w_j) e_j, dκ = β (R conj(e) − S' conj(w)),
 // G = R − β κ w^T, dλ += G conj(S_{t-1}), fut = conj(λ) G. Sums over the columns j (dθq, dθk, dβ) go through
 // shared memory, the decay gradients are added with atomicAdd (one per block and feature).
-extern "C" __global__ void bayes_delta_bwd(const float* theta, const float* v, i64 ld, i64 seq_len, i64 heads, i64 hd, i64 chunk, const float* params, i64 decay_off, const float* d_out, const float* states, float* scratch, float* d_theta, float* d_v, float* grads) {
+extern "C" __global__ void __launch_bounds__(1024) bayes_delta_bwd(const float* theta, const float* v, i64 ld, i64 seq_len, i64 heads, i64 hd, i64 chunk, const float* params, i64 decay_off, const float* d_out, const float* states, float* scratch, float* d_theta, float* d_v, float* grads) {
     __shared__ float red_q[64 * 64], red_k[64 * 64], red_b[64];
     const i64 bh = blockIdx.x, s = bh / heads, h = bh % heads, w = heads * hd, chunks = (seq_len + chunk - 1) / chunk;
     const int j = threadIdx.x >> 4, lane = threadIdx.x & 15;
