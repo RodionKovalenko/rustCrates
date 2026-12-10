@@ -316,7 +316,14 @@ fn engine_bench_command(args: &[String]) -> Result<(), Box<dyn std::error::Error
     let half = args.get(3).is_none_or(|p| p != "f32");
     let steps: usize = args.get(4).map(|s| s.parse()).transpose()?.unwrap_or(5);
     fn run<B: Backend>(backend: B, micro: usize, steps: usize) {
-        let config = EngineConfig::default();
+        // ENGINE_ARCH picks a preset; SEQ_LEN, WIDTH (heads keep hd = 64), LAYERS, FFN override it.
+        let mut config = std::env::var("ENGINE_ARCH").ok().map(|a| EngineConfig::preset(&a).unwrap_or_else(|| panic!("unknown ENGINE_ARCH {a}"))).unwrap_or_default();
+        let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<usize>().ok());
+        if let Some(seq_len) = env("SEQ_LEN") { config.seq_len = seq_len; }
+        if let Some(width) = env("WIDTH") { config.width = width; config.heads = (width / 64).max(1); config.ffn_hidden = 4 * width; }
+        if let Some(layers) = env("LAYERS") { config.layers = layers; }
+        if let Some(ffn) = env("FFN") { config.ffn_hidden = ffn; }
+        println!("{config:?}");
         let t = config.seq_len;
         let mut model = Model::new(backend, config.clone(), 1);
         let (mut m, mut v) = (model.backend.zeros(model.layout.total), model.backend.zeros(model.layout.total));
