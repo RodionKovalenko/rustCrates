@@ -71,6 +71,7 @@ pub(super) fn real_layout(c: &EngineConfig) -> Layout {
         real_layers,
         real_final_gamma,
         groups: None,
+        torus: None,
     }
 }
 

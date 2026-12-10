@@ -153,6 +153,13 @@ pub struct EngineConfig {
     /// `tied_head`).
     #[serde(default)]
     pub factorized_head: bool,
+    /// Torus output (documentation section 12c): token v = coordinates (k1, k2, k3), each one of K = ceil(V^(1/3))
+    /// positions (K = 37 for the GPT-NeoX vocabulary, coordinates from a clustering of trained embeddings in
+    /// `tokenizers/torus_gptneox.bin`), P(v | x) = P(k1 | x) P(k2 | k1, x) P(k3 | k1, k2, x); every factor is a small
+    /// SwiGLU layer (hidden 2w) on x plus a learned vector of the earlier coordinates, then K logits. Replaces the
+    /// V-way softmax (about half the training cost).
+    #[serde(default)]
+    pub torus_head: bool,
     #[serde(default)]
     pub real: bool,
     /// Tokenizer file the model was trained with (empty: the GPT-NeoX tokenizer of the project).
@@ -164,7 +171,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         // New models: full attention over the sequence, complex values, plain residuals (checkpoints without these
         // fields keep the RM behaviour, see the serde defaults).
-        Self { vocab_size: 50282, width: 256, layers: 12, heads: 4, ffn_hidden: 1024, window: 512, seq_len: 512, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: BayesLayers::None, bayes_delta: false, pyramid_blocks: 0, factorized_head: false, real: false, tokenizer: String::new() }
+        Self { vocab_size: 50282, width: 256, layers: 12, heads: 4, ffn_hidden: 1024, window: 512, seq_len: 512, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: BayesLayers::None, bayes_delta: false, pyramid_blocks: 0, factorized_head: false, torus_head: false, real: false, tokenizer: String::new() }
     }
 }
 
@@ -233,6 +240,27 @@ impl EngineConfig {
     }
 
     /// Factorized output: (groups A, members per group B), B = ceil(sqrt(V)), A = ceil(V / B).
+    /// Positions per torus coordinate: the smallest K with K^3 >= V.
+    pub fn torus_k(&self) -> usize {
+        let mut k = (self.vocab_size as f64).cbrt().floor() as usize;
+        while k * k * k < self.vocab_size {
+            k += 1;
+        }
+        k
+    }
+
+    /// Torus coordinates (k1, k2, k3) of token v: the clustering of `tokenizers/torus_gptneox.bin` for the GPT-NeoX
+    /// vocabulary, otherwise the base-K digits of v.
+    pub fn torus_coordinates(&self, v: u32) -> (u32, u32, u32) {
+        let k = self.torus_k() as u32;
+        if self.vocab_size == TORUS_GPTNEOX.len() / 3 && self.tokenizer.is_empty() {
+            let c = &TORUS_GPTNEOX[3 * v as usize..3 * v as usize + 3];
+            (c[0] as u32, c[1] as u32, c[2] as u32)
+        } else {
+            (v / (k * k), (v / k) % k, v % k)
+        }
+    }
+
     pub fn output_groups(&self) -> (usize, usize) {
         let b = (self.vocab_size as f64).sqrt().ceil() as usize;
         (self.vocab_size.div_ceil(b), b)
@@ -287,6 +315,7 @@ impl EngineConfig {
             // Round 11: bayes-triple with pyramid attention (64 tokens exact, then 32 blocks per level).
             "bayes-triple-pyramid" => Some(Self { window: 64, pyramid_blocks: 32, ..Self::preset("bayes-triple").unwrap() }),
             // The pyramid model with the delta rule in its Bayes layers.
+            "bayes-triple-pyramid-delta-torus" => Some(Self { torus_head: true, ..Self::preset("bayes-triple-pyramid-delta").unwrap() }),
             "bayes-triple-pyramid-delta" => Some(Self { bayes_delta: true, ..Self::preset("bayes-triple-pyramid").unwrap() }),
             "bayes-triple-local" => Some(Self { window: 64, ..Self::preset("bayes-triple").unwrap() }),
             "bayes-noattn" => Some(Self { bayes_layers: BayesLayers::NoAttention, factorized_head: true, ..Self::preset("herm-wo-all").unwrap() }),
@@ -385,6 +414,25 @@ pub struct BayesOffsets {
     pub wo: ComplexWeight,
 }
 
+/// One factor of the torus output: logits = swiglu(x A + [Ca | Cb][cond]) B + bias, cond = the earlier coordinates.
+#[derive(Clone, Copy, Debug)]
+pub struct TorusLevel {
+    /// Conditioning vectors (conds x hidden each for the two SwiGLU halves), A (2w x 2 hidden), B (hidden x K), bias (K).
+    pub cond_a: usize,
+    pub cond_b: usize,
+    pub a: usize,
+    pub b: usize,
+    pub bias: usize,
+    pub conds: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TorusOffsets {
+    pub k: usize,
+    pub hidden: usize,
+    pub levels: [TorusLevel; 3],
+}
+
 /// Group table of the factorized output.
 #[derive(Clone, Copy, Debug)]
 pub struct GroupOffsets {
@@ -429,6 +477,8 @@ pub struct Layout {
     pub head_bias: usize,
     /// Factorized output (with `factorized_head`).
     pub groups: Option<GroupOffsets>,
+    /// Torus output (with `torus_head`).
+    pub torus: Option<TorusOffsets>,
 }
 
 impl Layout {
@@ -512,7 +562,7 @@ impl Layout {
             layers.push(LayerOffsets { attention_norm, wqkv, ctl_q, ctl_k, wo, qk_scale, hedgehog, mixer, bayes, pyramid_bias, ffn_norm, w1, b1, w2, b2 });
         }
         let final_norm = c.standard_residual.then(|| norm(&mut add, "final_norm"));
-        let (ctl, head) = if c.tied_head { (0, 0) } else { (add("ctl".into(), vec![2 * w, w]), add("head".into(), vec![w, c.vocab_size])) };
+        let (ctl, head) = if c.tied_head || c.torus_head { (0, 0) } else { (add("ctl".into(), vec![2 * w, w]), add("head".into(), vec![w, c.vocab_size])) };
         let head_bias = add("head_bias".into(), vec![c.vocab_size]);
         assert!(!c.factorized_head || c.tied_head, "factorized_head needs tied_head");
         let groups = c.factorized_head.then(|| {
@@ -522,7 +572,22 @@ impl Layout {
             let bias = add("groups.bias".into(), vec![count]);
             GroupOffsets { re, im, bias, count, size }
         });
-        Self { segments, total, embedding_re, embedding_im, input_norm, layers, final_norm, ctl, head, head_bias, real_layers: Vec::new(), real_final_gamma: 0, groups }
+        assert!(!(c.torus_head && c.factorized_head), "torus_head and factorized_head exclude each other");
+        let torus = c.torus_head.then(|| {
+            let (k, hidden) = (c.torus_k(), 2 * w);
+            let conds = [1, k, k * k];
+            let levels = conds.iter().enumerate().map(|(i, &conds)| TorusLevel {
+                cond_a: add(format!("torus{i}.cond_a"), vec![conds, hidden]),
+                cond_b: add(format!("torus{i}.cond_b"), vec![conds, hidden]),
+                a: add(format!("torus{i}.a"), vec![2 * w, 2 * hidden]),
+                b: add(format!("torus{i}.b"), vec![hidden, k]),
+                bias: add(format!("torus{i}.bias"), vec![k]),
+                conds,
+            });
+            let levels: Vec<TorusLevel> = levels.collect();
+            TorusOffsets { k, hidden, levels: [levels[0], levels[1], levels[2]] }
+        });
+        Self { segments, total, embedding_re, embedding_im, input_norm, layers, final_norm, ctl, head, head_bias, real_layers: Vec::new(), real_final_gamma: 0, groups, torus }
     }
 
     pub fn segment(&self, name: &str) -> Option<&Segment> {
@@ -708,7 +773,13 @@ pub fn initial_parameters(c: &EngineConfig, layout: &Layout, seed: u64) -> Vec<f
             }
         }
     }
-    if !c.tied_head {
+    if let Some(t) = layout.torus {
+        for lv in t.levels {
+            xavier(2 * w, 2 * t.hidden, &mut p[lv.a..lv.a + 2 * w * 2 * t.hidden], &mut rng);
+            xavier(t.hidden, t.k, &mut p[lv.b..lv.b + t.hidden * t.k], &mut rng);
+        }
+    }
+    if !c.tied_head && !c.torus_head {
         xavier(w, w, &mut p[layout.ctl..layout.ctl + 2 * w * w], &mut rng);
         xavier(w, c.vocab_size, &mut p[layout.head..layout.head + w * c.vocab_size], &mut rng);
     }
@@ -829,6 +900,11 @@ struct Workspace<B: Backend> {
     real: B::Buf,
     d_real: B::Buf,
     logits: B::Buf,
+    /// Torus output: SwiGLU input [a | b] and output of one chunk, and their gradients.
+    torus_h: B::Buf,
+    torus_g: B::Buf,
+    torus_dg: B::Buf,
+    torus_dh: B::Buf,
     // backward temporaries
     dx: B::Buf,
     dtmp: B::Buf,
@@ -869,6 +945,20 @@ struct Workspace<B: Backend> {
     hprobs: B::Buf,
     bayes_scratch: B::Buf,
 }
+
+/// One torus factor on `rows` rows of `x` from row `x_row`: h = x A + [Ca | Cb][cond] (rows x 2 hidden),
+/// g = swiglu(h), logits = g B + bias (rows x K).
+#[allow(clippy::too_many_arguments)]
+fn torus_level_forward<B: Backend>(b: &B, params: &B::Buf, lv: &TorusLevel, t: &TorusOffsets, w: usize, x: &B::Buf, x_row: usize, rows: usize, cond: &B::Ids, cond_off: usize, h: &mut B::Buf, g: &mut B::Buf, logits: &mut B::Buf) {
+    b.embed(params, lv.cond_a, lv.cond_b, cond, cond_off, rows, t.hidden, h);
+    b.gemm(&Gemm::new(rows, 2 * t.hidden, 2 * w, false, false).offsets(x_row * 2 * w, lv.a, 0).accumulate(), x, params, h);
+    b.swiglu(h, rows, t.hidden, g);
+    b.gemm(&Gemm::new(rows, t.k, t.hidden, false, false).offsets(0, lv.b, 0), g, params, logits);
+    b.add_row_vector(logits, rows, t.k, params, lv.bias);
+}
+
+/// Torus coordinates of the GPT-NeoX vocabulary (u8 triples per token id, `kaggle/torus_coords.py`).
+static TORUS_GPTNEOX: &[u8] = include_bytes!("../tokenizers/torus_gptneox.bin");
 
 /// Token positions per head chunk: the logits of a chunk (`chunk x vocab`) are the largest buffer.
 pub const HEAD_CHUNK: usize = 1024;
@@ -1065,7 +1155,11 @@ impl<B: Backend> Model<B> {
             stats_final: z(if c.standard_residual { rows * 3 } else { 1 }),
             real: z(rows * w),
             d_real: z(rows * w),
-            logits: z(chunk * c.vocab_size),
+            logits: z(chunk * if c.torus_head { c.torus_k() } else { c.vocab_size }),
+            torus_h: z(if c.torus_head { chunk * 4 * w } else { 1 }),
+            torus_g: z(if c.torus_head { chunk * 2 * w } else { 1 }),
+            torus_dg: z(if c.torus_head { chunk * 2 * w } else { 1 }),
+            torus_dh: z(if c.torus_head { chunk * 4 * w } else { 1 }),
             dx: z(rows * 2 * w),
             dtmp: z(rows * 2 * w),
             d_out: z(rows * 2 * w),
@@ -1135,6 +1229,24 @@ impl<B: Backend> Model<B> {
             let split = |f: &dyn Fn(u32) -> u32| targets.iter().map(|&v| if v == IGNORE_TARGET { IGNORE_TARGET } else { f(v) }).collect::<Vec<u32>>();
             (self.backend.upload_ids(&split(&|v| v / size as u32)), self.backend.upload_ids(&split(&|v| v % size as u32)))
         });
+        let torus_ids = self.config.torus_head.then(|| {
+            // Per factor: conditioning ids (0 | k1 | k1 K + k2) and target ids (k1 | k2 | k3).
+            let k = self.config.torus_k() as u32;
+            let mut ids: [Vec<u32>; 6] = Default::default();
+            for &v in targets {
+                let (c, t) = if v == IGNORE_TARGET {
+                    ([0, 0, 0], [IGNORE_TARGET; 3])
+                } else {
+                    let (k1, k2, k3) = self.config.torus_coordinates(v);
+                    ([0, k1, k1 * k + k2], [k1, k2, k3])
+                };
+                for i in 0..3 {
+                    ids[i].push(c[i]);
+                    ids[3 + i].push(t[i]);
+                }
+            }
+            ids.map(|v| self.backend.upload_ids(&v))
+        });
         let inputs = self.backend.upload_ids(inputs);
         let targets = self.backend.upload_ids(targets);
         let mut ws = self.workspace(batch);
@@ -1144,9 +1256,10 @@ impl<B: Backend> Model<B> {
             return loss;
         }
         self.forward(&mut ws, &inputs);
-        let loss = match &factor_ids {
-            Some((groups, members)) => self.factorized_head(&mut ws, groups, members, backward, grad_scale, counted),
-            None => self.head(&mut ws, &targets, backward, grad_scale, counted),
+        let loss = match (&factor_ids, &torus_ids) {
+            (Some((groups, members)), _) => self.factorized_head(&mut ws, groups, members, backward, grad_scale, counted),
+            (_, Some(ids)) => self.torus_head(&mut ws, ids, backward, grad_scale, counted),
+            _ => self.head(&mut ws, &targets, backward, grad_scale, counted),
         };
         if backward {
             self.backward(&mut ws, &inputs);
@@ -1222,6 +1335,11 @@ impl<B: Backend> Model<B> {
         let (b, l, w, v) = (&self.backend, &self.layout, self.config.width, self.config.vocab_size);
         let position = context.len() - 1;
         let x = if l.final_norm.is_some() { &ws.final_normed } else { &ws.final_x };
+        if self.config.torus_head {
+            let log_probs = self.torus_log_probs(x, position);
+            self.workspace = Some(ws);
+            return log_probs;
+        }
         if self.config.tied_head {
             // Re<x, e_v> = x_re . Er_v + x_im . Ei_v
             b.gemm(&Gemm::new(1, v, w, false, true).ld(2 * w, w, v).offsets(position * 2 * w, l.embedding_re, 0), x, &self.params, &mut ws.logits);
@@ -1575,6 +1693,76 @@ impl<B: Backend> Model<B> {
             }
         }
         loss / counted as f64
+    }
+
+    /// Torus output in chunks: loss −log P(k1 | x) − log P(k2 | k1, x) − log P(k3 | k1, k2, x) per counted position
+    /// (`ids` = conditioning ids of the three factors, then their target ids); with `backward`, the gradients of the
+    /// torus parameters and d(head input) in `dx`.
+    fn torus_head(&mut self, ws: &mut Workspace<B>, ids: &[B::Ids; 6], backward: bool, grad_scale: f32, counted: usize) -> f64 {
+        let (c, l) = (&self.config, &self.layout);
+        let (rows, w) = (ws.rows, c.width);
+        let t = l.torus.expect("torus head without torus parameters");
+        let b = &self.backend;
+        let x = if l.final_norm.is_some() { &ws.final_normed } else { &ws.final_x };
+        let mut loss = 0.0;
+        let chunk = HEAD_CHUNK.min(rows);
+        let scale = grad_scale / counted as f32;
+        for start in (0..rows).step_by(chunk) {
+            let len = chunk.min(rows - start);
+            for (i, lv) in t.levels.iter().enumerate() {
+                torus_level_forward(b, &self.params, lv, &t, w, x, start, len, &ids[i], start, &mut ws.torus_h, &mut ws.torus_g, &mut ws.logits);
+                loss += b.cross_entropy(&mut ws.logits, len, t.k, &ids[3 + i], start, scale);
+                if backward {
+                    // logits now hold d(loss)/d(logits).
+                    b.column_sums(&ws.logits, len, t.k, &mut self.grads, lv.bias);
+                    b.gemm(&Gemm::new(t.hidden, t.k, len, true, false).offsets(0, 0, lv.b).accumulate(), &ws.torus_g, &ws.logits, &mut self.grads);
+                    b.gemm(&Gemm::new(len, t.hidden, t.k, false, true).offsets(0, lv.b, 0), &ws.logits, &self.params, &mut ws.torus_dg);
+                    b.swiglu_backward(&ws.torus_h, &ws.torus_dg, len, t.hidden, &mut ws.torus_dh);
+                    b.gemm(&Gemm::new(2 * w, 2 * t.hidden, len, true, false).offsets(start * 2 * w, 0, lv.a).accumulate(), x, &ws.torus_dh, &mut self.grads);
+                    let mut dx = Gemm::new(len, 2 * w, 2 * t.hidden, false, true).offsets(0, lv.a, start * 2 * w);
+                    if i > 0 {
+                        dx = dx.accumulate();
+                    }
+                    b.gemm(&dx, &ws.torus_dh, &self.params, &mut ws.dx);
+                    b.embed_backward(&ws.torus_dh, &ids[i], start, len, t.hidden, &mut self.grads, lv.cond_a, lv.cond_b);
+                }
+            }
+        }
+        loss / counted as f64
+    }
+
+    /// log P(v | x) of every token from the torus output at row `position` of `x` (the leftover places of the K^3
+    /// grid keep a little probability, so the values sum to at most 1).
+    fn torus_log_probs(&self, x: &B::Buf, position: usize) -> Vec<f32> {
+        let (b, c, l) = (&self.backend, &self.config, &self.layout);
+        let w = c.width;
+        let t = l.torus.expect("torus head without torus parameters");
+        let row = b.download(x)[position * 2 * w..(position + 1) * 2 * w].to_vec();
+        let mut level_log_probs = Vec::new();
+        for lv in &t.levels {
+            // One row per value of the conditioning coordinates.
+            let n = lv.conds;
+            let xs = b.upload(&row.repeat(n));
+            let ids = b.upload_ids(&(0..n as u32).collect::<Vec<_>>());
+            let (mut h, mut g, mut logits) = (b.zeros(n * 2 * t.hidden), b.zeros(n * t.hidden), b.zeros(n * t.k));
+            torus_level_forward(b, &self.params, lv, &t, w, &xs, 0, n, &ids, 0, &mut h, &mut g, &mut logits);
+            let mut values = b.download(&logits);
+            values.truncate(n * t.k);
+            for logits in values.chunks_mut(t.k) {
+                let max = logits.iter().fold(f32::NEG_INFINITY, |m, v| m.max(*v));
+                let log_sum = logits.iter().map(|v| (v - max).exp()).sum::<f32>().ln() + max;
+                logits.iter_mut().for_each(|v| *v -= log_sum);
+            }
+            level_log_probs.push(values);
+        }
+        let k = t.k as u32;
+        (0..c.vocab_size as u32)
+            .map(|v| {
+                let (k1, k2, k3) = c.torus_coordinates(v);
+                let pair = k1 * k + k2;
+                level_log_probs[0][k1 as usize] + level_log_probs[1][pair as usize] + level_log_probs[2][(pair * k + k3) as usize]
+            })
+            .collect()
     }
 
     /// Tied head: logits Re<x, e_v> = x_re Er^T + x_im Ei^T (+ bias), in chunks; with `backward`, the embedding and

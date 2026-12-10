@@ -900,3 +900,20 @@ Reihenfolge (Absprache): erst einen Ersatz für Attention finden, dann die Torus
     Bit-Code deutlich): Tokens nach ihren gelernten Einbettungen hierarchisch clustern (k1 grob, k3 fein);
     häufige Tokens ggf. mit eigenem Platz.
   - Vergleich: bestes Modell + Torus-Ausgabe gegen bestes Modell (9000 Schritte), Geschwindigkeit messen.
+  Umsetzung (10.12.2026, Preset bayes-triple-pyramid-delta-torus, Option torus_head):
+  - Volle Projektion statt einer einzelnen komplexen Zahl pro Kreis (eine von-Mises-Spitze wäre zu eng): jeder
+    Faktor ist eine kleine SwiGLU-Schicht, logits = swiglu(x A + C[Bedingung]) B + c mit A (2w x 4w), B (2w x 37).
+    Bedingung: nichts (k1), k1 (k2), Paar (k1, k2) (k3) als gelernter Vektor C; 37 Logits je Faktor.
+    Verlust = Summe der drei Kreuzentropien = −log P(v), direkt mit der Softmax vergleichbar. Die 371 freien
+    Gitterplätze (37³ − 50.282) behalten etwas Wahrscheinlichkeit; bei der Generierung wird über die Token normiert.
+  - Koordinaten (kaggle/torus_coords.py -> src/neural_networks/tokenizers/torus_gptneox.bin): ausgeglichenes
+    hierarchisches k-means auf den gelernten Einbettungen von bayes-triple-pyramid-delta (Runde 11), nur Token, die
+    in den Daten mindestens 100-mal vorkommen (17.449); Mittelwert und erste Hauptrichtung (Häufigkeit) entfernt;
+    die übrigen Token füllen die freien Plätze. Die Cluster sind noch grob (Einbettungen nach 40 M Token wenig
+    semantisch); nach einem längeren Training neu clustern.
+  - Ein- und Ausgabe nicht mehr gebunden: die Einbettung (50.282 x 2w) ist nur noch Eingabe, der Kopf hat
+    ~3 M Parameter (Breite 256).
+  - Geschwindigkeit CPU (4 Kerne, T = 2048): Breite 256 / 12 Schichten 91 -> 118 Tokens/s (+30 %), Breite 128 /
+    6 Schichten 360 -> 650 Tokens/s (+80 %). Auf der GPU erst nach dem Quota-Reset messbar.
+  - Tests: Gradienten aller Torus-Segmente gegen finite Differenzen, next_token_logits = Verlust, Koordinaten
+    bijektiv (Test torus_output_is_a_distribution...).

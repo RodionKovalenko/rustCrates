@@ -267,6 +267,25 @@ fn engine_pretrain_command(args: &[String]) -> Result<(), Box<dyn std::error::Er
             settings.config.seq_len = seq_len.parse()?;
         }
     }
+    // Smaller models (CPU experiments): WIDTH (heads keep head_dim 64, FFN 4 x width) and LAYERS of a new model.
+    let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<usize>().ok());
+    if !settings.resume {
+        if let Some(width) = env("WIDTH") {
+            settings.config.width = width;
+            settings.config.heads = (width / 64).max(1);
+            settings.config.ffn_hidden = 4 * width;
+        }
+        if let Some(layers) = env("LAYERS") {
+            settings.config.layers = layers;
+        }
+    }
+    // ENGINE_CHECKPOINT: path prefix of the checkpoint (several runs side by side); EVAL_EVERY: validation interval.
+    if let Ok(prefix) = std::env::var("ENGINE_CHECKPOINT") {
+        settings.checkpoint = prefix.into();
+    }
+    if let Some(every) = env("EVAL_EVERY") {
+        settings.eval_every = every;
+    }
     if !settings.resume {
         println!("Architecture of a new model: {:?}", settings.config);
     }
