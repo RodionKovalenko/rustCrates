@@ -34,6 +34,10 @@ pub struct EngineTrainSettings {
     pub learning_rate: f64,
     pub warmup_steps: usize,
     pub resume: bool,
+    /// One schedule over several runs (env TOTAL_STEPS): training ends at this absolute step, and warmup and cosine
+    /// decay follow the absolute step, so a resumed run continues the schedule instead of starting a new one.
+    /// Without it every run has its own schedule over `steps` further steps.
+    pub total_steps: Option<usize>,
     pub eval_every: usize,
     pub eval_batches: usize,
     pub log_every: usize,
@@ -58,6 +62,7 @@ impl EngineTrainSettings {
             learning_rate: 3e-4,
             warmup_steps: 500,
             resume: false,
+            total_steps: std::env::var("TOTAL_STEPS").ok().and_then(|s| s.parse().ok()),
             eval_every: 500,
             eval_batches: 20,
             log_every: 50,
@@ -296,7 +301,7 @@ pub fn pretrain<B: Backend>(backend: B, settings: &EngineTrainSettings) -> Resul
     }
     let started = Instant::now();
     let first_step = state.step;
-    let last_step = first_step + settings.steps;
+    let last_step = settings.total_steps.map_or(first_step + settings.steps, |total| total.max(first_step));
     let mut shard_tokens = read_shard(&train_files[state.shard % train_files.len()])?;
     let mut order = window_order(state.shard, shard_tokens.len() / len);
     let largest = shard_tokens.iter().chain(val.iter()).copied().max().unwrap_or(0) as usize;
@@ -329,7 +334,10 @@ pub fn pretrain<B: Backend>(backend: B, settings: &EngineTrainSettings) -> Resul
         }
         let starts: Vec<usize> = order[position..position + settings.batch_size].iter().map(|w| w * len).collect();
         state.window = Some(position + settings.batch_size);
-        let lr = learning_rate(step - first_step, settings.learning_rate, settings.warmup_steps, settings.steps.max(settings.warmup_steps + 1));
+        let lr = match settings.total_steps {
+            Some(total) => learning_rate(step, settings.learning_rate, settings.warmup_steps, total.max(settings.warmup_steps + 1)),
+            None => learning_rate(step - first_step, settings.learning_rate, settings.warmup_steps, settings.steps.max(settings.warmup_steps + 1)),
+        };
 
         // Gradients of the batch mean loss, summed over micro-batches (each weighted by its share of the batch).
         model.zero_grads();

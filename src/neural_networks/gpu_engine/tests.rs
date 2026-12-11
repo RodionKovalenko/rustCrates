@@ -7,7 +7,7 @@ use super::{
 };
 
 fn tiny() -> EngineConfig {
-    EngineConfig { vocab_size: 40, width: 32, layers: 2, heads: 2, ffn_hidden: 24, window: 3, seq_len: 8, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: crate::neural_networks::gpu_engine::model::BayesLayers::None, bayes_delta: false, pyramid_blocks: 0, factorized_head: false, torus_head: false, real: false, tokenizer: String::new() }
+    EngineConfig { vocab_size: 40, width: 32, layers: 2, heads: 2, ffn_hidden: 24, window: 3, seq_len: 8, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: crate::neural_networks::gpu_engine::model::BayesLayers::None, bayes_delta: false, pyramid_blocks: 0, factorized_head: false, torus_head: false, torus_frequent: 0, torus_first_scale: 0, real: false, tokenizer: String::new() }
 }
 
 fn real_tiny(window: usize) -> EngineConfig {
@@ -348,6 +348,7 @@ fn every_architecture_variant_has_exact_gradients() {
     check_architecture(EngineConfig { factorized_head: true, ..all.clone() });
     check_architecture(EngineConfig { torus_head: true, tied_head: true, ..all.clone() });
     check_architecture(EngineConfig { torus_head: true, tied_head: false, pyramid_blocks: 2, window: 4, bayes_layers: BayesLayers::Triple, bayes_delta: true, layers: 3, ..all.clone() });
+    check_architecture(EngineConfig { torus_head: true, torus_frequent: 12, torus_first_scale: 3, tied_head: false, pyramid_blocks: 2, window: 4, bayes_layers: BayesLayers::Triple, bayes_delta: true, layers: 3, ..all.clone() });
     // The real control model (window 3 and full).
     for window in [3, 8] {
         check_architecture(real_tiny(window));
@@ -363,7 +364,7 @@ fn old_checkpoint_configs_load_as_the_rm_architecture() {
     let german = EngineConfig { tokenizer: "src/neural_networks/tokenizers/german_bpe_32k.json".into(), vocab_size: 32000, ..EngineConfig::default() };
     assert_eq!(serde_json::from_str::<EngineConfig>(&serde_json::to_string(&german).unwrap()).unwrap(), german);
     assert!(Layout::new(&config).final_norm.is_none());
-    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "herm-wo-all-wav-hybrid2-qk-sel", "herm-wo-all-wav-hybrid-hh", "bayes-hybrid", "bayes-2attn", "bayes-noattn", "bayes-triple", "bayes-triple-local", "bayes-triple-delta", "bayes-triple-pyramid", "bayes-triple-pyramid-delta", "bayes-triple-pyramid-delta-torus", "real"] {
+    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "herm-wo-all-wav-hybrid2-qk-sel", "herm-wo-all-wav-hybrid-hh", "bayes-hybrid", "bayes-2attn", "bayes-noattn", "bayes-triple", "bayes-triple-local", "bayes-triple-delta", "bayes-triple-pyramid", "bayes-triple-pyramid-delta", "bayes-triple-pyramid-delta-torus", "bayes-triple-pyramid-delta-torus2", "real"] {
         assert_eq!(EngineConfig::preset(name).unwrap().seq_len, 512);
     }
     // The real control model has about the parameters of the complex one.
@@ -760,6 +761,33 @@ fn torus_output_is_a_distribution_and_uses_the_clustered_coordinates() {
 }
 
 #[test]
+fn hybrid_torus_output_is_a_distribution_and_uses_the_context_clusters() {
+    use super::model::TorusPlace;
+    // GPT-NeoX table: 2048 frequent tokens with their own first-factor class, the rest a bijection onto the 37^3 grid.
+    let big = EngineConfig::preset("bayes-triple-pyramid-delta-torus2").unwrap();
+    assert_eq!(big.torus_k(), 37);
+    let (mut frequent, mut places) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    for v in 0..big.vocab_size as u32 {
+        match big.torus_place(v) {
+            TorusPlace::Frequent(i) => assert!(i < 2048 && frequent.insert(i), "token {v}: class {i} twice or too large"),
+            TorusPlace::Rare(a, b, c) => assert!(a < 37 && b < 37 && c < 37 && places.insert((a, b, c)), "token {v} shares its place"),
+        }
+    }
+    assert_eq!(frequent.len(), 2048);
+    // " der" (GPT-NeoX id 1784) is one of the most frequent tokens in German text.
+    assert!(matches!(big.torus_place(1784), TorusPlace::Frequent(_)));
+    // Small vocabulary: tokens 0..20 frequent, 27 = 3^3 rare tokens fill the grid exactly, so P sums to 1.
+    let config = EngineConfig { vocab_size: 47, width: 16, layers: 2, heads: 2, ffn_hidden: 12, window: 8, seq_len: 8, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: true, attention_output: true, rms_norm: true, torus_head: true, torus_frequent: 20, torus_first_scale: 3, bayes_layers: super::model::BayesLayers::Hybrid, ..tiny() };
+    assert_eq!(config.torus_k(), 3);
+    assert_eq!(config.torus_place(5), TorusPlace::Frequent(5));
+    assert_eq!(config.torus_place(46), TorusPlace::Rare(2, 2, 2));
+    let mut model = Model::new(CpuBackend, config.clone(), 4);
+    let logp = model.next_token_logits(&[3, 9, 12]);
+    let total: f64 = logp.iter().map(|l| (*l as f64).exp()).sum();
+    assert!((total - 1.0).abs() < 1e-4, "{total}");
+}
+
+#[test]
 fn factorized_output_is_a_distribution_over_the_whole_vocabulary() {
     // log P(v) from next_token_logits: exp sums to 1 over all V tokens (A groups x B members, last group partial).
     let config = EngineConfig { vocab_size: 47, width: 16, layers: 2, heads: 2, ffn_hidden: 12, window: 8, seq_len: 8, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: true, attention_output: true, rms_norm: true, tied_head: true, factorized_head: true, bayes_layers: super::model::BayesLayers::Hybrid, ..tiny() };
@@ -1084,7 +1112,7 @@ mod cuda_backend {
     /// Loss and every gradient of the CUDA backend against the CPU backend (same parameters, same batch).
     /// `grad_scale` is the loss scale of the GPU pass (as in training with f16 GEMMs); its gradients are divided by it.
     fn compare(precision: Precision, tolerance: f64, grad_scale: f32) {
-        let rm = EngineConfig { vocab_size: 300, width: 64, layers: 2, heads: 4, ffn_hidden: 96, window: 5, seq_len: 32, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: crate::neural_networks::gpu_engine::model::BayesLayers::None, bayes_delta: false, pyramid_blocks: 0, factorized_head: false, torus_head: false, real: false, tokenizer: String::new() };
+        let rm = EngineConfig { vocab_size: 300, width: 64, layers: 2, heads: 4, ffn_hidden: 96, window: 5, seq_len: 32, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: crate::neural_networks::gpu_engine::model::BayesLayers::None, bayes_delta: false, pyramid_blocks: 0, factorized_head: false, torus_head: false, torus_frequent: 0, torus_first_scale: 0, real: false, tokenizer: String::new() };
         let new = EngineConfig { window: 32, complex_values: true, standard_residual: true, standard_rope: true, ..rm.clone() };
         let real = EngineConfig { width: 48, heads: 4, ffn_hidden: 80, real: true, ..new.clone() };
         let herm_wo = EngineConfig { hermitian_scores: true, attention_output: true, ..new.clone() };
@@ -1186,7 +1214,7 @@ fn german_tokenizer_loads_in_rust_and_round_trips() {
 #[test]
 #[ignore]
 fn print_preset_parameter_counts() {
-    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "herm-wo-all-wav-hybrid2-qk-sel", "herm-wo-all-wav-hybrid-hh", "bayes-hybrid", "bayes-2attn", "bayes-noattn", "bayes-triple", "bayes-triple-local", "bayes-triple-delta", "bayes-triple-pyramid", "bayes-triple-pyramid-delta", "bayes-triple-pyramid-delta-torus", "real"] {
+    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "herm-wo-all-wav-hybrid2-qk-sel", "herm-wo-all-wav-hybrid-hh", "bayes-hybrid", "bayes-2attn", "bayes-noattn", "bayes-triple", "bayes-triple-local", "bayes-triple-delta", "bayes-triple-pyramid", "bayes-triple-pyramid-delta", "bayes-triple-pyramid-delta-torus", "bayes-triple-pyramid-delta-torus2", "real"] {
         let (total, layers) = Layout::new(&EngineConfig::preset(name).unwrap()).parameter_counts();
         println!("PRESET {name}: {:.1} M total, {:.1} M in the layers", total as f64 / 1e6, layers as f64 / 1e6);
     }
@@ -1196,7 +1224,7 @@ fn print_preset_parameter_counts() {
 #[cfg(feature = "gpu-engine")]
 #[test]
 fn gpu_check_models_have_workspaces_of_the_gpu_size() {
-    for arch in ["bayes-hybrid", "bayes-2attn", "bayes-noattn", "bayes-triple", "bayes-triple-local", "bayes-triple-delta", "bayes-triple-pyramid", "bayes-triple-pyramid-delta", "bayes-triple-pyramid-delta-torus", "herm-wo-all-wav-hybrid-hh"] {
+    for arch in ["bayes-hybrid", "bayes-2attn", "bayes-noattn", "bayes-triple", "bayes-triple-local", "bayes-triple-delta", "bayes-triple-pyramid", "bayes-triple-pyramid-delta", "bayes-triple-pyramid-delta-torus", "bayes-triple-pyramid-delta-torus2", "herm-wo-all-wav-hybrid-hh"] {
         let c = super::check::small_config(&EngineConfig::preset(arch).unwrap());
         let mut m = Model::new(CpuBackend, c.clone(), 3);
         let ids: Vec<u32> = (0..3 * (c.seq_len + 1)).map(|i| (i * 7 % c.vocab_size) as u32).collect();
