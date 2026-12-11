@@ -917,3 +917,18 @@ Reihenfolge (Absprache): erst einen Ersatz für Attention finden, dann die Torus
     6 Schichten 360 -> 650 Tokens/s (+80 %). Auf der GPU erst nach dem Quota-Reset messbar.
   - Tests: Gradienten aller Torus-Segmente gegen finite Differenzen, next_token_logits = Verlust, Koordinaten
     bijektiv (Test torus_output_is_a_distribution...).
+  Ergebnis CPU-Vergleich (10./11.12.2026, Breite 128, 6 Schichten, T = 512, Batch 8 x 512, LR 6e-4, je 2 Kerne,
+  lokale Wikipedia-Shards, Validierung 850 k Token):
+    Schritt   100    200    300    400    500    600    700    800
+    Softmax   9,553  7,205  6,678  6,090  5,609  5,330* 5,230* 5,140*
+    Torus     8,117  7,524  6,814  6,390  6,178  5,971  5,776  5,687
+    Tempo: Softmax ~360 Tokens/s, Torus ~600 Tokens/s (x1,7).
+    * Softmax ab Schritt 557 fortgesetzt (Zeitlimit der Umgebung); resume startet den LR-Plan neu (Warmup ab
+      5e-5 über weitere 800 Schritte), Torus lief mit dem normalen Abfall bis 6e-5. Softmax war hier also eher
+      benachteiligt und liegt trotzdem 0,55 vorn.
+  - Torus lernt nur in den ersten ~150 Schritten schneller (37 statt 50.282 Klassen), danach pro Schritt klar
+    schlechter; auch pro Rechenzeit vorn liegt die Softmax (5,39 nach 1,9 h gegen Torus 5,69 nach 1,5 h).
+  - Fazit: in dieser Form (grobe Koordinaten) kein Ersatz für die volle Softmax. Mögliche Verbesserungen:
+    Koordinaten aus länger trainierten Einbettungen, häufigste Token mit eigenem Platz in k1, oder Torus nur für
+    seltene Token (adaptive Softmax-artig). GPU-Vergleich bei T = 2048 steht noch aus.
+  - Nebenbefund: engine-pretrain resume zählt die Schritte zusätzlich (557 + 800) und startet Warmup/Cosinus neu.
