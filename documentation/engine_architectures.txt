@@ -948,4 +948,8 @@ Reihenfolge (Absprache): erst einen Ersatz für Attention finden, dann die Torus
     Schritt   100    200    300    400    500    600    700    800
     Torus2    7,725  6,660  5,713  5,290  5,048  4,823  4,655  4,573
     Torus2 liegt bei jedem Messpunkt vor Softmax und Torus (Schritt 800: 4,57 gegen 5,14 und 5,69).
+    Softmax sauber wiederholt (gleicher LR-Plan wie Torus2, ab Schritt 541 mit TOTAL_STEPS fortgesetzt; der Plan
+    läuft nahtlos weiter, lr 5,65e-4 bei 550 bis 6e-5 bei 800 wie bei Torus2):
+    Softmax   9,553  7,205  6,678  6,090  5,609  5,278  5,077  4,989
+    Torus2 bleibt bei Schritt 800 um 0,42 vorn (4,573 gegen 4,989).
     Vorbehalt: kurzes Training (3,3 M Token); der GPU-Vergleich bei T = 2048 (Runde 12) entscheidet.
