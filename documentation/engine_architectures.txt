@@ -953,3 +953,118 @@ Reihenfolge (Absprache): erst einen Ersatz für Attention finden, dann die Torus
     Softmax   9,553  7,205  6,678  6,090  5,609  5,278  5,077  4,989
     Torus2 bleibt bei Schritt 800 um 0,42 vorn (4,573 gegen 4,989).
     Vorbehalt: kurzes Training (3,3 M Token); der GPU-Vergleich bei T = 2048 (Runde 12) entscheidet.
+
+12c-2. Torus2 Schritt für Schritt (Forward-Pass, alle Formeln mit Form der Größen)
+-----------------------------------------------------------------------------------
+Schreibweise in diesem Abschnitt:
+  Skalar   eine einzelne Zahl, z. B. p, k1, F                       (kursiv gedacht, keine Klammer-Angabe)
+  Vektor   eine Zeile von n reellen Zahlen, geschrieben v ∈ ℝ^n      (immer Zeilenvektor, wie im Code eine Zeile)
+  Matrix   m Zeilen × n Spalten, geschrieben M ∈ ℝ^(m×n)
+  v[j]     der j-te Eintrag eines Vektors (ein Skalar), M[i] die i-te Zeile einer Matrix (ein Vektor)
+  v · M    Vektor mal Matrix: (1×m)·(m×n) = Vektor ∈ ℝ^n
+  u ⊙ v    elementweises Produkt zweier gleich langer Vektoren (Vektor)
+  [u | v]  zwei Vektoren hintereinandergehängt (Länge addiert sich)
+  σ(z)     = 1 / (1 + e^(−z)), Sigmoid eines Skalars;  silu(z) = z · σ(z); auf Vektoren elementweise
+
+Größen (GPU-Modell; CPU-Versuch: w = 128):
+  w  = 256     Breite (komplexe Werte pro Token)
+  V  = 50.282  Vokabular
+  F  = 2.048   häufige Token mit eigener Klasse
+  K  = 37      Stellungen pro Torus-Koordinate (kleinstes K mit K³ ≥ V − F = 48.234)
+  H0 = 4w = 1.024   versteckte Breite der ersten Stufe;  H = 2w = 512 die der Stufen 2 und 3
+
+0) Was vorher feststeht (offline, kaggle/torus_coords_context.py, Datei torus_gptneox_f2048.bin)
+   Jedes Token v hat einen festen Platz, der beim Training nicht mehr geändert wird:
+     - häufig (eines der F häufigsten Token):  Klasse i ∈ {0 .. F−1}  (Rang nach Häufigkeit)
+     - selten:  drei Koordinaten (k1, k2, k3), jede ∈ {0 .. K−1}, verschiedene Token = verschiedene Tripel.
+   So entstehen die Koordinaten (alles reelle Zahlen):
+     n(c, v)      Skalar: wie oft Kontexttoken c direkt vor v steht (und getrennt: direkt nach v)
+     PPMI(v, c) = max(0, log( N · n(c, v) / (n(v) · n(c)) ))   Skalar; N = Anzahl aller Paare,
+                  n(v), n(c) = wie oft v bzw. c vorkommt. > 0 heißt: c steht öfter neben v als zufällig.
+     u_v ∈ ℝ^2048  Vektor: PPMI mit den 1024 häufigsten Token links, dann rechts; auf Länge 1 normiert
+     ū_v ∈ ℝ^96    Vektor: u_v auf die 96 wichtigsten Richtungen projiziert (Eigenvektoren von U^T U,
+                  U ∈ ℝ^(n×2048) = alle u_v als Zeilen), wieder auf Länge 1 normiert
+     k1 = Cluster von ū_v unter 37 gleich großen Clustern (k-means, höchstens K² = 1.369 Token pro Cluster)
+     k2 = Untercluster innerhalb von k1 (37 Untercluster, höchstens K = 37 Token)
+     k3 = Platz innerhalb des Unterclusters (häufigere Token zuerst)
+   Idee: Token, die in ähnlichen Umgebungen stehen, landen in derselben Gruppe. Dann ist "welche Gruppe kommt
+   als Nächstes" leicht vorherzusagen, und innerhalb der Gruppe bleibt nur noch eine kleine Auswahl.
+
+1) Eingang der Ausgabeschicht
+   Nach der letzten Schicht und der End-Norm hat jede Position t einen komplexen Zustand mit w Werten. Der
+   Torus-Kopf liest ihn als reellen Vektor (Speicherform planar, Abschnitt 1):
+     x = [Re x_1 .. Re x_w | Im x_1 .. Im x_w] ∈ ℝ^(2w)          (Vektor, 512 Zahlen)
+   Ab hier ist alles reell. Jede Position wird unabhängig behandelt; im Code stehen n Positionen als Zeilen
+   einer Matrix X ∈ ℝ^(n×2w), und jede Formel unten gilt dann Zeile für Zeile.
+
+2) Ein "Faktor" (dieselbe Bauform für alle drei Stufen s = 0, 1, 2)
+   Eingaben:  x ∈ ℝ^(2w), Bedingung c (Skalar, ganzzahlig: welche Zeile der Bedingungstabellen)
+   Parameter der Stufe s (gelernt):
+     A_s  ∈ ℝ^(2w × 2h)     Matrix (h = H0 für s = 0, sonst H)
+     Ca_s ∈ ℝ^(m × h)       Matrix, eine Zeile pro möglichem Wert der Bedingung (m = 1, K bzw. K²)
+     Cb_s ∈ ℝ^(m × h)       Matrix, ebenso
+     B_s  ∈ ℝ^(h × o)       Matrix (o = Anzahl Ausgaben: F + K für s = 0, sonst K)
+     b_s  ∈ ℝ^o             Vektor (Bias)
+   Rechnung:
+     q   = x · A_s                         ∈ ℝ^(2h)   Vektor: lineare Projektion des Zustands
+     q_a = q[0 .. h−1] + Ca_s[c]           ∈ ℝ^h      Vektor: erste Hälfte + Zeile c der Tabelle Ca
+     q_b = q[h .. 2h−1] + Cb_s[c]          ∈ ℝ^h      Vektor: zweite Hälfte + Zeile c der Tabelle Cb
+     g   = silu(q_a) ⊙ q_b                 ∈ ℝ^h      Vektor: SwiGLU (q_a entscheidet, wie viel von q_b durchgeht)
+     z   = g · B_s + b_s                   ∈ ℝ^o      Vektor: die Logits (ein Skalar pro möglicher Ausgabe)
+     p_s[j] = exp(z[j]) / Σ_i exp(z[i])    Skalar je j; p_s ∈ ℝ^o ist eine Wahrscheinlichkeitsverteilung
+                                                      (alle p_s[j] ≥ 0, Summe 1)
+   Die Bedingung wirkt also nur über die zwei addierten Zeilen Ca_s[c], Cb_s[c]: dieselbe Projektion x·A_s,
+   aber je nach bisher gewählter Gruppe ein anderer Schwerpunkt im versteckten Raum.
+
+3) Die drei Stufen
+   Stufe 0 (keine Bedingung, c = 0):     p_0 ∈ ℝ^(F+K)
+       p_0[i]      (i < F)   = Wahrscheinlichkeit, dass das häufige Token mit Klasse i kommt
+       p_0[F + k1]           = Wahrscheinlichkeit, dass ein seltenes Token aus Gruppe k1 kommt
+   Stufe 1 (Bedingung c = k1):           p_1 ∈ ℝ^K,  p_1[k2] = P(Untergruppe k2 | Gruppe k1, x)
+   Stufe 2 (Bedingung c = k1·K + k2):    p_2 ∈ ℝ^K,  p_2[k3] = P(Platz k3 | k1, k2, x)
+     (k1·K + k2 ist ein Skalar ∈ {0 .. K²−1}: das Paar (k1, k2) als eine Zahl, Zeile der Tabellen Ca_2, Cb_2)
+
+4) Wahrscheinlichkeit eines Tokens v (Skalar)
+     v häufig mit Klasse i:          P(v | x) = p_0[i]
+     v selten mit (k1, k2, k3):      P(v | x) = p_0[F + k1] · p_1[k2] · p_2[k3]
+                                     (p_1 mit Bedingung k1, p_2 mit Bedingung k1·K + k2 gerechnet)
+   Das ist die Kettenregel P(a, b, c) = P(a) · P(b | a) · P(c | a, b). Summe über alle Token:
+     Σ_i p_0[i] + Σ_k1 p_0[F+k1] · Σ_k2 p_1[k2] · Σ_k3 p_2[k3] = Σ_i p_0[i] + Σ_k1 p_0[F+k1] · 1 · 1 = 1,
+   wenn alle K³ Plätze belegt wären. Belegt sind 48.234 von 50.653; die 2.419 leeren Plätze behalten etwas
+   Wahrscheinlichkeit, die Summe über die echten Token ist daher etwas kleiner als 1 (nie größer): ein ehrlicher,
+   mit der Softmax vergleichbarer Verlust.
+
+5) Training (Verlust und welche Stufen rechnen)
+   Ziel ist das nächste Token v. Beim Training sind k1 und k2 von v bekannt (Teacher Forcing), deshalb laufen
+   alle drei Stufen für alle Positionen gleichzeitig, jede mit der richtigen Bedingung:
+     Verlust ℓ = −log P(v | x)                                                         (Skalar)
+       häufig:  ℓ = −log p_0[i]                    (Stufen 1 und 2 zählen nicht: Ziel "ignorieren", Gradient 0)
+       selten:  ℓ = −log p_0[F+k1] − log p_1[k2] − log p_2[k3]
+   Gemittelt über alle Positionen; Gradient je Stufe wie bei jeder Softmax: dℓ/dz = p_s − onehot(Ziel) ∈ ℝ^o,
+   danach rückwärts durch B_s, SwiGLU, A_s und die benutzten Zeilen Ca_s[c], Cb_s[c]; dx summiert sich über die
+   drei Stufen und läuft in die Schichten zurück.
+
+6) Generierung (volle Verteilung über alle V Token)
+   Stufe 0 einmal; Stufe 1 für alle K möglichen k1 (K Zeilen); Stufe 2 für alle K² Paare (1.369 Zeilen), dann
+   Formel aus 4) für jedes Token. (Möglich, noch nicht gebaut: beim Ziehen erst k1 ziehen und nur dafür weiterrechnen
+   – 3 statt 1.407 Zeilen.)
+
+7) Kosten gegen die volle Softmax (w = 256, pro Position, vorwärts)
+                          Parameter        Multiplikationen
+   Softmax (ctl + head)   13,05 M          2w·w + w·V            = 13,0 M
+   Torus2  Stufe 0         3,19 M          2w·2H0 + H0·(F+K)     =  3,18 M
+           Stufe 1         0,58 M          2w·2H + H·K           =  0,54 M
+           Stufe 2         1,95 M          2w·2H + H·K           =  0,54 M  (Tabellen Ca_2, Cb_2 = 1,4 M)
+           zusammen        5,71 M                                   4,27 M  (etwa 3x weniger)
+   Die Einbettung (V × w, komplex) bleibt als Eingangstabelle; mit Torus wird sie nicht mehr als Ausgabe benutzt.
+
+8) Code (src/neural_networks/gpu_engine/model.rs)
+   torus_place(v)          Platz eines Tokens (Frequent(i) oder Rare(k1, k2, k3))
+   torus_level_forward     Schritt 2) für n Zeilen: embed (Ca/Cb-Zeilen), GEMM x·A, swiglu, GEMM g·B, Bias
+   torus_head              Schritte 2)–5) beim Training, in Blöcken von HEAD_CHUNK Positionen, mit Rückwärtsrechnung
+   torus_log_probs         Schritt 6) bei der Generierung
+   Preset bayes-triple-pyramid-delta-torus2: torus_head, torus_frequent = 2048, torus_first_scale = 4.
+   Der alte Torus (Preset ...-torus) ist derselbe Ablauf mit F = 0 (Stufe 0 hat nur K Ausgaben), H0 = 2w und
+   Koordinaten aus Einbettungen (torus_gptneox.bin).
+   Zum Namen: die ursprüngliche Idee (12c oben) waren drei Kreise mit von-Mises-Verteilung. Gebaut ist ein
+   K × K × K-Gitter; die Kreis-Geometrie wird nicht benutzt, jede Koordinate ist eine normale Klasse.
