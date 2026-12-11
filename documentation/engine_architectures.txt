@@ -932,3 +932,20 @@ Reihenfolge (Absprache): erst einen Ersatz für Attention finden, dann die Torus
     Koordinaten aus länger trainierten Einbettungen, häufigste Token mit eigenem Platz in k1, oder Torus nur für
     seltene Token (adaptive Softmax-artig). GPU-Vergleich bei T = 2048 steht noch aus.
   - Nebenbefund: engine-pretrain resume zählt die Schritte zusätzlich (557 + 800) und startet Warmup/Cosinus neu.
+    Behoben (11.12.2026): mit TOTAL_STEPS=N endet das Training bei Schritt N, Warmup/Cosinus folgen dem absoluten
+    Schritt; ohne TOTAL_STEPS bleibt das alte Verhalten (eigener Plan pro Lauf).
+  Zweite Version (11.12.2026, Preset bayes-triple-pyramid-delta-torus2, Optionen torus_frequent, torus_first_scale):
+  - Hybrid: die F = 2048 häufigsten Token (87,5 % des Textes) haben eine eigene Klasse im ersten Faktor (F + 37
+    Logits); nur die 48.234 übrigen gehen über den Torus (Klasse F + k1, dann P(k2 | k1), P(k3 | k1, k2)).
+    Weiter eine echte Verteilung über das ganze Vokabular (Test hybrid_torus_output_is_a_distribution...).
+  - Plätze ohne trainiertes Modell (kaggle/torus_coords_context.py -> tokenizers/torus_gptneox_f2048.bin): PPMI des
+    vorigen und des nächsten Tokens (1024 häufigste Kontexttoken), 96 Hauptrichtungen, ausgeglichenes
+    hierarchisches k-means (Kriterium klassenbasierter Sprachmodelle, Brown-Clustering). Die Gruppen sind sichtbar
+    sinnvoll (englische Nomen, Namensanfänge, Zahlen, Wortendungen ...).
+  - Erster Faktor doppelt so breit (hidden 4w statt 2w).
+  - CPU-Tempo (Breite 128, 6 Schichten, T = 512, 4 Kerne): Softmax 344, Torus 687, Torus2 647 Tokens/s.
+  - CPU-Lauf mit denselben Einstellungen wie oben (800 Schritte, gleicher LR-Plan):
+    Schritt   100    200    300    400    500    600    700    800
+    Torus2    7,725  6,660  5,713  5,290  5,048  4,823  4,655  4,573
+    Torus2 liegt bei jedem Messpunkt vor Softmax und Torus (Schritt 800: 4,57 gegen 5,14 und 5,69).
+    Vorbehalt: kurzes Training (3,3 M Token); der GPU-Vergleich bei T = 2048 (Runde 12) entscheidet.
