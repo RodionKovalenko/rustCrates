@@ -300,6 +300,26 @@ Modell ein eigener Lauf:
     Folgerung: mit Fenster 512 sieht die Attention genug lokalen Kontext; das Überschreiben der Delta-Regel hilft
     nur, wenn die Attention wenig sieht (Pyramide mit 64 exakten Token). Delta bleibt im Fenster-Modell aus.
 
+Runde 13 (12.12.2026), bayes-triple + Torus2 (Preset bayes-triple-torus2), Einstellungen wie Runde 12:
+  Architektur                 Schritt 1500   3000   4500   5000   Ende            Tokens/s
+  bayes-triple (Softmax)           3,90   3,41   3,11   3,07   3,017 (5422)     7.354
+  bayes-triple-torus2              3,80   3,44   3,21   3,19   3,036 (6601)     8.970
+  ...-pyramid-delta-torus2         3,80   3,43   3,21   -      3,052 (6268)     8.528   (Runde 12)
+  Loss nach Position (Ende):      0-256    256-512   512-1024   1024-2048
+    bayes-triple-torus2          3,067    3,095     3,044      3,011     (Schritt 6601)
+  - GPU-Selbsttest bestanden (Verlust CPU = GPU 7,624663, Gradienten bis 1,5e-6 gleich).
+  - Torus2 ist auf dem besseren Grundmodell NICHT besser: nur am Anfang vorn (-0,10 bei 1500), ab 3000 hinten,
+    bei 4500 und 5000 um 0,10-0,12 schlechter als die Softmax. Trotz ~22 % mehr Tempo (Teil davon Schwankung der
+    T4) am Ende knapp hinter der Softmax (3,036 gegen 3,017).
+  - Auffällig: bayes-triple-torus2 und pyramid-delta-torus2 haben fast dieselbe Kurve (3,80 / 3,43 / 3,21), obwohl
+    die Grundmodelle mit Softmax 0,1 auseinanderliegen. Der Torus2-Kopf begrenzt also die Qualität: ab etwa 3,2
+    wird die Vorhersage der seltenen Token (13 % des Textes) über drei feste Gruppen-Stufen zum Engpass; die
+    Softmax kann jedes Token einzeln schärfen und nutzt das bessere Grundmodell aus.
+  - Im Pyramiden-Modell (Runde 12) war Torus2 nur deshalb vorn, weil dort die Softmax-Kurve selbst schwächer war.
+  - Folgerung: bestes Modell bleibt bayes-triple mit voller Softmax. Torus2 lohnt sich für kleine Modelle (CPU) und
+    frühes Training; für das lange Training müsste der Kopf mehr Token direkt vorhersagen (F = 8192 oder mehr) oder
+    die Gruppen müssten mitlernen.
+
 Runde 8 (10.12.2026), Attention + Wavelet + Bayes im Wechsel (Abschnitt 12d), LR 6e-4, 9000 Schritte:
   Architektur                 Schritt 1500   3000   4500   6000   7500   9000   Tokens/s   Parameter
   herm-wo-all-wav-hybrid           3,82   3,33   3,12   2,98   2,89   2,845   11.450      50,4 M
