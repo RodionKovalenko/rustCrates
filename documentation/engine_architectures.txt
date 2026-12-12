@@ -262,6 +262,28 @@ Runde 11 (10.12.2026), Pyramiden-Attention bei Kontext 2048 (Abschnitt 12g), LR 
     Positionsbereichen 0,02-0,03 besser; trotz 146 Schritten weniger am Ende 3,185 statt 3,207. Kosten 3 % Tempo
     (6.660 statt 6.870 Tokens/s), keine zusätzlichen Parameter. Die Delta-Regel bleibt eingeschaltet.
 
+Runde 12 (12.12.2026), gleiche Einstellungen wie Runde 11 (Kontext 2048, 4 x 2048 Token, LR 6e-4, 1,7 h), jedes
+Modell ein eigener Lauf:
+  Architektur                 Schritt 1500   3000   4500   Ende            Tokens/s
+  bayes-triple (Fenster 512)       3,90   3,41   3,11   3,017 (5422)     7.354
+  bayes-triple-pyramid-delta       3,90   3,49   3,22   3,185 (4910)     6.660   (Runde 11)
+  ...-pyramid-delta-torus          4,37   3,81   3,52   3,322 (6305)     8.534
+  ...-pyramid-delta-torus2         (läuft; erster Start hing im GPU-Selbsttest, siehe unten)
+  bayes-triple-delta               (läuft)
+  Loss nach Position (Ende):      0-256    256-512   512-1024   1024-2048
+    bayes-triple                 3,095    3,079     3,033      2,975     (Schritt 5422)
+    ...-pyramid-delta-torus      3,348    3,377     3,344      3,291     (Schritt 6305)
+  - bayes-triple (gleitendes Fenster 512 statt Pyramide mit 64 + Blöcken) ist bei 2048 klar besser: ab Schritt 3000
+    0,08-0,11 vor dem Pyramiden-Modell, am Ende 3,017 gegen 3,185, und schneller (7.354 gegen 6.660 Tokens/s).
+    Die Frage aus Runde 11 ist damit beantwortet: der Rückstand lag an der Pyramide, nicht an der Länge 2048.
+    Die Pyramide spart erst bei viel längerem Kontext (sie wächst mit log T statt mit dem Fenster); bei 2048 ist
+    das Fenster 512 billig genug und genauer.
+  - Alter Torus (F = 0, Koordinaten aus Einbettungen): pro Schritt deutlich schlechter (+0,3 bei 4500), 28 %
+    schneller, auch bei gleicher Zeit hinten (3,32 gegen 3,19). Bestätigt den CPU-Befund (12c).
+  - Torus2, erster Start: hing 2 h 40 min im GPU-Selbsttest (das kleine Prüfmodell hat V = 300 < F = 2048,
+    V − F lief über, torus_k suchte endlos). Behoben (small_config begrenzt torus_frequent auf 64, torus_k prüft
+    F < V); das Kaggle-Notebook des hängenden Laufs gelöscht, um den GPU-Platz freizugeben; Neustart als -s2kb.
+
 Runde 8 (10.12.2026), Attention + Wavelet + Bayes im Wechsel (Abschnitt 12d), LR 6e-4, 9000 Schritte:
   Architektur                 Schritt 1500   3000   4500   6000   7500   9000   Tokens/s   Parameter
   herm-wo-all-wav-hybrid           3,82   3,33   3,12   2,98   2,89   2,845   11.450      50,4 M
