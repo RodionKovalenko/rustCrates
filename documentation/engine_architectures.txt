@@ -320,6 +320,23 @@ Runde 13 (12.12.2026), bayes-triple + Torus2 (Preset bayes-triple-torus2), Einst
     frühes Training; für das lange Training müsste der Kopf mehr Token direkt vorhersagen (F = 8192 oder mehr) oder
     die Gruppen müssten mitlernen.
 
+Runde 13b (12.12.2026), Pyramide mit exaktem Fenster 512 (Preset bayes-triple-pyramid512), sonst wie bayes-triple:
+  Architektur                 Schritt 1500   3000   Ende            Tokens/s
+  bayes-triple (Fenster 512)       3,905  3,407  3,017 (5422)     7.354
+  bayes-triple-pyramid512          3,910  3,408  3,264 (3668)     4.988
+  bayes-triple-pyramid (W = 64)    3,93   3,51   3,207 (5056)     6.870   (Runde 11)
+  Loss nach Position (Ende, Schritt 3668): 3,328 | 3,338 | 3,279 | 3,221
+  - GPU-Selbsttest bestanden (Verlust CPU = GPU 11,837875, Gradienten bis 1,2e-6 gleich).
+  - Bei gleicher Schrittzahl praktisch identisch mit bayes-triple (+0,005 / +0,001): bei Kontext 2048 bringen die
+    64 zusätzlichen Blöcke jenseits von 512 Token nichts Messbares. Was dort steht, liefern offenbar schon Bayes
+    und Wavelet; der Validierungs-Loss braucht selten exakten Fernabruf.
+  - Aber 32 % langsamer (4.988 gegen 7.354 Tokens/s), daher nach 1,7 h nur Schritt 3668. Der Pyramiden-Kernel
+    rechnet pro (Token, Head) einen eigenen Block mit einfachen Schleifen über ~576 Kandidaten; die Fenster-
+    Attention nutzt GEMMs. Bei 64 exakten Token fiel das kaum auf, bei 512 dominiert es.
+  - Folgerung: Die Pyramide lohnt sich erst, wenn das Fenster den Kontext nicht mehr abdeckt (8k und mehr) und
+    exakter Fernabruf gemessen wird (MQAR). Vorher muss der Kernel schneller werden: das exakte Fenster als
+    gekachelte Attention (wie die Fenster-Attention), nur die Blöcke mit dem Kandidaten-Kernel.
+
 Runde 8 (10.12.2026), Attention + Wavelet + Bayes im Wechsel (Abschnitt 12d), LR 6e-4, 9000 Schritte:
   Architektur                 Schritt 1500   3000   4500   6000   7500   9000   Tokens/s   Parameter
   herm-wo-all-wav-hybrid           3,82   3,33   3,12   2,98   2,89   2,845   11.450      50,4 M
