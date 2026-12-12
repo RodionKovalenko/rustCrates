@@ -268,11 +268,12 @@ Modell ein eigener Lauf:
   bayes-triple (Fenster 512)       3,90   3,41   3,11   3,017 (5422)     7.354
   bayes-triple-pyramid-delta       3,90   3,49   3,22   3,185 (4910)     6.660   (Runde 11)
   ...-pyramid-delta-torus          4,37   3,81   3,52   3,322 (6305)     8.534
-  ...-pyramid-delta-torus2         (läuft; erster Start hing im GPU-Selbsttest, siehe unten)
+  ...-pyramid-delta-torus2         3,80   3,43   3,21   3,052 (6268)     8.528
   bayes-triple-delta               (läuft)
   Loss nach Position (Ende):      0-256    256-512   512-1024   1024-2048
     bayes-triple                 3,095    3,079     3,033      2,975     (Schritt 5422)
     ...-pyramid-delta-torus      3,348    3,377     3,344      3,291     (Schritt 6305)
+    ...-pyramid-delta-torus2     3,085    3,108     3,062      3,024     (Schritt 6268)
   - bayes-triple (gleitendes Fenster 512 statt Pyramide mit 64 + Blöcken) ist bei 2048 klar besser: ab Schritt 3000
     0,08-0,11 vor dem Pyramiden-Modell, am Ende 3,017 gegen 3,185, und schneller (7.354 gegen 6.660 Tokens/s).
     Die Frage aus Runde 11 ist damit beantwortet: der Rückstand lag an der Pyramide, nicht an der Länge 2048.
@@ -283,6 +284,14 @@ Modell ein eigener Lauf:
   - Torus2, erster Start: hing 2 h 40 min im GPU-Selbsttest (das kleine Prüfmodell hat V = 300 < F = 2048,
     V − F lief über, torus_k suchte endlos). Behoben (small_config begrenzt torus_frequent auf 64, torus_k prüft
     F < V); das Kaggle-Notebook des hängenden Laufs gelöscht, um den GPU-Platz freizugeben; Neustart als -s2kb.
+    GPU-Selbsttest des Neustarts bestanden (Verlust CPU = GPU 7,582050, Gradienten bis 1,5e-6 gleich).
+  - Torus2 gegen dasselbe Modell mit voller Softmax (pyramid-delta): bei gleicher Schrittzahl besser, der Vorsprung
+    schrumpft aber (-0,10 bei 1500, -0,06 bei 3000, -0,02 bei 4500); 28 % schneller (8.528 gegen 6.660 Tokens/s),
+    daher bei gleicher Zeit klar vorn: 3,052 gegen 3,185 (-0,13). Alle Positionsbereiche besser.
+    Gegen den alten Torus: -0,27 bei Schritt 4500 – die drei Verbesserungen (häufige Token direkt, Kontext-
+    Cluster, breitere erste Stufe) machen aus dem schlechtesten Kopf den besten pro Rechenzeit.
+  - Ob Torus2 bei sehr langem Training pro Schritt hinter die Softmax fällt, ist offen (Vorsprung schrumpft);
+    der Zeitvorteil bleibt. Nächster Schritt: Torus2 auf das bessere Grundmodell bayes-triple(-delta) mit Fenster 512.
 
 Runde 8 (10.12.2026), Attention + Wavelet + Bayes im Wechsel (Abschnitt 12d), LR 6e-4, 9000 Schritte:
   Architektur                 Schritt 1500   3000   4500   6000   7500   9000   Tokens/s   Parameter
