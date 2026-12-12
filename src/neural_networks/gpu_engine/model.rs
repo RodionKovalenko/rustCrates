@@ -349,6 +349,8 @@ impl EngineConfig {
             "bayes-triple-pyramid-delta-torus" => Some(Self { torus_head: true, ..Self::preset("bayes-triple-pyramid-delta").unwrap() }),
             // Hybrid torus (12c, second version): 2048 frequent tokens direct, context-clustered torus places for the
             // rest, first factor twice as wide (hidden 4 w).
+            // Round 13: the best base model of round 12 (window 512, no delta) with the hybrid torus output.
+            "bayes-triple-torus2" => Some(Self { torus_head: true, torus_frequent: TORUS_F2048_FREQUENT as usize, torus_first_scale: 4, ..Self::preset("bayes-triple").unwrap() }),
             "bayes-triple-pyramid-delta-torus2" => Some(Self { torus_frequent: TORUS_F2048_FREQUENT as usize, torus_first_scale: 4, ..Self::preset("bayes-triple-pyramid-delta-torus").unwrap() }),
             "bayes-triple-pyramid-delta" => Some(Self { bayes_delta: true, ..Self::preset("bayes-triple-pyramid").unwrap() }),
             "bayes-triple-local" => Some(Self { window: 64, ..Self::preset("bayes-triple").unwrap() }),
