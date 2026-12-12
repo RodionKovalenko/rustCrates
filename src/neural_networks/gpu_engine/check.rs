@@ -14,7 +14,9 @@ pub fn small_config(c: &EngineConfig) -> EngineConfig {
     let (width, ffn_hidden) = if c.real { (48, 80) } else { (64, 96) };
     // Pyramid attention: a small window and 2 blocks per level, so that the check reaches levels 1 to 3.
     let (window, pyramid_blocks) = if c.pyramid_blocks > 0 { (4, 2) } else { (c.window.min(32), 0) };
-    EngineConfig { vocab_size: 300, width, heads: 4, ffn_hidden, seq_len: 32, window, pyramid_blocks, layers, ..c.clone() }
+    // Hybrid torus: keep frequent tokens and torus places both present in the small vocabulary.
+    let torus_frequent = c.torus_frequent.min(64);
+    EngineConfig { vocab_size: 300, width, heads: 4, ffn_hidden, seq_len: 32, window, pyramid_blocks, layers, torus_frequent, ..c.clone() }
 }
 
 /// Result of a comparison: relative loss difference and the largest relative gradient difference (with its segment).

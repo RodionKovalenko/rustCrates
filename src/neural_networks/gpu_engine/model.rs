@@ -250,6 +250,7 @@ impl EngineConfig {
     /// Factorized output: (groups A, members per group B), B = ceil(sqrt(V)), A = ceil(V / B).
     /// Positions per torus coordinate: the smallest K with K^3 >= V (minus the frequent tokens).
     pub fn torus_k(&self) -> usize {
+        assert!(self.torus_frequent < self.vocab_size, "torus_frequent {} must be below the vocabulary size {}", self.torus_frequent, self.vocab_size);
         let n = self.vocab_size - self.torus_frequent;
         let mut k = (n as f64).cbrt().floor().max(1.0) as usize;
         while k * k * k < n {
