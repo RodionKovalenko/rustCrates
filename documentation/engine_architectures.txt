@@ -269,9 +269,10 @@ Modell ein eigener Lauf:
   bayes-triple-pyramid-delta       3,90   3,49   3,22   3,185 (4910)     6.660   (Runde 11)
   ...-pyramid-delta-torus          4,37   3,81   3,52   3,322 (6305)     8.534
   ...-pyramid-delta-torus2         3,80   3,43   3,21   3,052 (6268)     8.528
-  bayes-triple-delta               (läuft)
+  bayes-triple-delta               3,90   3,46   3,17   3,000 (6037)     8.226
   Loss nach Position (Ende):      0-256    256-512   512-1024   1024-2048
     bayes-triple                 3,095    3,079     3,033      2,975     (Schritt 5422)
+    bayes-triple-delta           3,055    3,065     3,017      2,961     (Schritt 6037)
     ...-pyramid-delta-torus      3,348    3,377     3,344      3,291     (Schritt 6305)
     ...-pyramid-delta-torus2     3,085    3,108     3,062      3,024     (Schritt 6268)
   - bayes-triple (gleitendes Fenster 512 statt Pyramide mit 64 + Blöcken) ist bei 2048 klar besser: ab Schritt 3000
@@ -291,7 +292,13 @@ Modell ein eigener Lauf:
     Gegen den alten Torus: -0,27 bei Schritt 4500 – die drei Verbesserungen (häufige Token direkt, Kontext-
     Cluster, breitere erste Stufe) machen aus dem schlechtesten Kopf den besten pro Rechenzeit.
   - Ob Torus2 bei sehr langem Training pro Schritt hinter die Softmax fällt, ist offen (Vorsprung schrumpft);
-    der Zeitvorteil bleibt. Nächster Schritt: Torus2 auf das bessere Grundmodell bayes-triple(-delta) mit Fenster 512.
+    der Zeitvorteil bleibt. Nächster Schritt: Torus2 auf das bessere Grundmodell bayes-triple mit Fenster 512.
+  - Delta-Regel im Modell mit Fenster 512: bei gleicher Schrittzahl schlechter (+0,06 bei 3000 und 4500, +0,05
+    bei 5000), anders als im Pyramiden-Modell (dort -0,02 bis -0,03). Das bessere Ende (3,000 gegen 3,017) kommt
+    nur von mehr Schritten: der Lauf war schneller (8.226 gegen 7.354 Tokens/s), obwohl die Delta-Regel Rechenzeit
+    kostet – die Kaggle-T4 schwanken also um ~10 %, Tempo-Vergleiche zwischen Läufen sind entsprechend unsicher.
+    Folgerung: mit Fenster 512 sieht die Attention genug lokalen Kontext; das Überschreiben der Delta-Regel hilft
+    nur, wenn die Attention wenig sieht (Pyramide mit 64 exakten Token). Delta bleibt im Fenster-Modell aus.
 
 Runde 8 (10.12.2026), Attention + Wavelet + Bayes im Wechsel (Abschnitt 12d), LR 6e-4, 9000 Schritte:
   Architektur                 Schritt 1500   3000   4500   6000   7500   9000   Tokens/s   Parameter
