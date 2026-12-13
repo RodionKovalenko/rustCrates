@@ -207,6 +207,12 @@ pub trait Backend {
     /// Backward pass: turns `dp` (gradient of the weights P) into the gradient of the scores,
     /// `ds = P * (dp - rowsum(P * dp))`, in place.
     fn softmax_window_backward(&self, p: &Self::Buf, dp: &mut Self::Buf, groups: usize, t: usize);
+    /// Band attention (EngineConfig::band_chunk): row-wise softmax of `rows` rows of `n` = 2 chunk scores, in place.
+    /// Row r is query i = r % t; its column jj is key j = ks + jj with ks = (max(i / chunk, 1) - 1) chunk; key j is
+    /// visible when `i - window <= j <= i`, all other weights are 0.
+    fn softmax_band(&self, s: &mut Self::Buf, rows: usize, n: usize, t: usize, chunk: usize, window: usize);
+    /// Backward pass of `softmax_band` (rows of length n): ds = P * (dp - rowsum(P * dp)), in place.
+    fn softmax_band_backward(&self, p: &Self::Buf, dp: &mut Self::Buf, rows: usize, n: usize);
     /// Hedgehog weights: per row i of the `groups` t x t blocks of nonnegative scores A, A_ij / (Σ_j A_ij + eps)
     /// over the causal window (j in [i - window, i]), 0 elsewhere; `sums` (groups x t) receives Σ_j A_ij + eps.
     fn normalize_window(&self, s: &mut Self::Buf, groups: usize, t: usize, window: usize, eps: f32, sums: &mut Self::Buf);

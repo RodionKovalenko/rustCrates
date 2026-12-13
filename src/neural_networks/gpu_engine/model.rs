@@ -168,6 +168,9 @@ pub struct EngineConfig {
     /// Hidden width of the first torus factor in units of w (0: 2 w like the other factors).
     #[serde(default)]
     pub torus_first_scale: usize,
+    /// Compute windowed attention as the full T x T matrix (as before the band kernel); only for comparisons.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dense_attention: bool,
     #[serde(default)]
     pub real: bool,
     /// Tokenizer file the model was trained with (empty: the GPT-NeoX tokenizer of the project).
@@ -179,7 +182,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         // New models: full attention over the sequence, complex values, plain residuals (checkpoints without these
         // fields keep the RM behaviour, see the serde defaults).
-        Self { vocab_size: 50282, width: 256, layers: 12, heads: 4, ffn_hidden: 1024, window: 512, seq_len: 512, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: BayesLayers::None, bayes_delta: false, pyramid_blocks: 0, factorized_head: false, torus_head: false, torus_frequent: 0, torus_first_scale: 0, real: false, tokenizer: String::new() }
+        Self { vocab_size: 50282, width: 256, layers: 12, heads: 4, ffn_hidden: 1024, window: 512, seq_len: 512, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: BayesLayers::None, bayes_delta: false, pyramid_blocks: 0, factorized_head: false, torus_head: false, torus_frequent: 0, torus_first_scale: 0, dense_attention: false, real: false, tokenizer: String::new() }
     }
 }
 
@@ -206,6 +209,19 @@ impl EngineConfig {
 
     /// Features per position of the final hidden states (2w planar complex, w real).
     /// Whether layer `l` has an attention / a wavelet mixer.
+    /// Band attention: with hermitian scores and a window shorter than the sequence, the scores are computed in
+    /// chunks of `window` queries against the 2 window keys before and at them (T x 2W instead of T x T); the result
+    /// is the same windowed softmax attention. The last chunk may be shorter. Returns the chunk length (= window).
+    pub fn band_chunk(&self) -> Option<usize> {
+        let (t, w) = (self.seq_len, self.window);
+        (self.hermitian_scores && !self.hedgehog && self.pyramid_blocks == 0 && !self.dense_attention && w > 0 && w < t).then_some(w)
+    }
+
+    /// Columns of one attention weight row: 2 window with band attention, otherwise T.
+    pub fn attention_columns(&self) -> usize {
+        self.band_chunk().map_or(self.seq_len, |c| 2 * c)
+    }
+
     pub fn layer_has_attention(&self, l: usize) -> bool {
         match self.bayes_layers {
             BayesLayers::None => {}
@@ -1018,6 +1034,15 @@ fn torus_level_forward<B: Backend>(b: &B, params: &B::Buf, lv: &TorusLevel, w: u
     b.add_row_vector(logits, rows, lv.k, params, lv.bias);
 }
 
+/// First key of the band of query chunk k (chunks of `cs` positions): the chunk before (the first chunk: 0), so
+/// the 2 cs keys from there cover every key within the window `cs` of the chunk's queries.
+/// (first key, queries, keys) of chunk k of a sequence of length t; at the end both can be fewer than cs and 2 cs.
+/// Weight columns past the keys are never written by the GEMMs; the band softmax sets them to 0 (they lie after i).
+fn band_shape(k: usize, cs: usize, t: usize) -> (usize, usize, usize) {
+    let ks = k.max(1).saturating_sub(1) * cs;
+    (ks, cs.min(t - k * cs), (2 * cs).min(t - ks))
+}
+
 /// Torus coordinates of the GPT-NeoX vocabulary (u8 triples per token id, `kaggle/torus_coords.py`).
 static TORUS_GPTNEOX: &[u8] = include_bytes!("../tokenizers/torus_gptneox.bin");
 /// Hybrid torus places of the GPT-NeoX vocabulary for F = 2048 (u16 first-factor class, u8 k2, u8 k3 per token id,
@@ -1182,7 +1207,7 @@ impl<B: Backend> Model<B> {
                 stats_k: z(if c.qk_norm { rows * c.heads } else { 1 }),
                 qr: z(rows * w),
                 kr: z(rows * w),
-                probs: z(if c.layer_has_attention(l) && c.pyramid_blocks == 0 { batch * c.heads * t * t } else { 1 }),
+                probs: z(if c.layer_has_attention(l) && c.pyramid_blocks == 0 { batch * c.heads * t * c.attention_columns() } else { 1 }),
                 pk: z(if c.layer_has_attention(l) && c.pyramid_blocks > 0 { rows * 2 * w } else { 1 }),
                 pv: z(if c.layer_has_attention(l) && c.pyramid_blocks > 0 { rows * 2 * w } else { 1 }),
                 lse: z(if c.layer_has_attention(l) && c.pyramid_blocks > 0 { rows * c.heads } else { 1 }),
@@ -1236,7 +1261,7 @@ impl<B: Backend> Model<B> {
             d_u: z(if mixer { rows * 2 * w } else { 1 }),
             d_cg: z(if mixer { rows * 4 * w } else { 1 }),
             d_vg: z(if mixer { rows * 4 * w } else { 1 }),
-            d_probs: z(if c.pyramid_blocks == 0 { batch * c.heads * t * t } else { 1 }),
+            d_probs: z(if c.pyramid_blocks == 0 { batch * c.heads * t * c.attention_columns() } else { 1 }),
             d_pk: z(if c.pyramid_blocks > 0 { rows * 2 * w } else { 1 }),
             d_pv: z(if c.pyramid_blocks > 0 { rows * 2 * w } else { 1 }),
             d_qkv: z(rows * 6 * w),
@@ -1602,9 +1627,21 @@ impl<B: Backend> Model<B> {
             } else if c.hermitian_scores {
                 // Re(q conj(k)) = [qr | qi] . [kr | ki]: the head-planar rows (2hd per head) directly.
                 let scale = 1.0 / ((2.0 * hd as f64).sqrt() + 1e-12) as f32;
-                for s in 0..batch {
-                    let g = Gemm::new(t, t, 2 * hd, false, true).ld(2 * w, 2 * w, t).offsets(s * t * 2 * w, s * t * 2 * w, s * heads * t * t).batched(heads, 2 * hd, 2 * hd, t * t).alpha(scale);
-                    b.gemm(&g, &a.qh, &a.kh, &mut a.probs);
+                if let Some(cs) = c.band_chunk() {
+                    // Band: the queries of chunk k against the keys from band_shape(k) (at most 2 cs columns).
+                    let n = 2 * cs;
+                    for s in 0..batch {
+                        for k in 0..t.div_ceil(cs) {
+                            let (ks, q, nk) = band_shape(k, cs, t);
+                            let g = Gemm::new(q, nk, 2 * hd, false, true).ld(2 * w, 2 * w, n).offsets((s * t + k * cs) * 2 * w, (s * t + ks) * 2 * w, (s * heads * t + k * cs) * n).batched(heads, 2 * hd, 2 * hd, t * n).alpha(scale);
+                            b.gemm(&g, &a.qh, &a.kh, &mut a.probs);
+                        }
+                    }
+                } else {
+                    for s in 0..batch {
+                        let g = Gemm::new(t, t, 2 * hd, false, true).ld(2 * w, 2 * w, t).offsets(s * t * 2 * w, s * t * 2 * w, s * heads * t * t).batched(heads, 2 * hd, 2 * hd, t * t).alpha(scale);
+                        b.gemm(&g, &a.qh, &a.kh, &mut a.probs);
+                    }
                 }
             } else {
                 // ComplexToLinear per head: [Qr_h | Qi_h] (rows x 2hd) times [W1; W2] (2hd x hd).
@@ -1622,11 +1659,25 @@ impl<B: Backend> Model<B> {
                 // Output already in att.
             } else if hedgehog {
                 b.normalize_window(&mut a.probs, batch * heads, t, c.window, HEDGEHOG_EPS, &mut a.hsum);
+            } else if let Some(cs) = c.band_chunk() {
+                b.softmax_band(&mut a.probs, batch * heads * t, 2 * cs, t, cs, c.window);
             } else {
                 b.softmax_window(&mut a.probs, batch * heads, t, c.window);
             }
             let aw = c.attention_width();
-            for s in 0..if lo.pyramid_bias.is_some() { 0 } else { batch } {
+            if let (Some(cs), None) = (c.band_chunk(), lo.pyramid_bias) {
+                let n = 2 * cs;
+                for s in 0..batch {
+                    for k in 0..t.div_ceil(cs) {
+                        let (ks, q, nk) = band_shape(k, cs, t);
+                        for part in 0..aw / w {
+                            let g = Gemm::new(q, hd, nk, false, false).ld(n, 6 * w, aw).offsets((s * heads * t + k * cs) * n, (s * t + ks) * 6 * w + 2 * w + part * 3 * w, (s * t + k * cs) * aw + part * w).batched(heads, t * n, hd, hd);
+                            b.gemm(&g, &a.probs, &a.qkv, &mut a.att);
+                        }
+                    }
+                }
+            }
+            for s in 0..if lo.pyramid_bias.is_some() || c.band_chunk().is_some() { 0 } else { batch } {
                 // Weighted values: Re(V) at columns 2w + h hd of qkv (and Im(V) at 5w + h hd with complex values).
                 for part in 0..aw / w {
                     let g = Gemm::new(t, hd, t, false, false).ld(t, 6 * w, aw).offsets(s * heads * t * t, s * t * 6 * w + 2 * w + part * 3 * w, s * t * aw + part * w).batched(heads, t * t, hd, hd);
@@ -1940,7 +1991,28 @@ impl<B: Backend> Model<B> {
                     b.pyramid_attention_backward(&a.qh, &a.kh, &a.qkv, &a.pk, &a.pv, &a.lse, &ws.d_att, rows, t, heads, hd, c.window, c.pyramid_blocks, &self.params, bias, scale, &mut ws.d_qh, &mut ws.d_kh, &mut ws.d_qkv, &mut ws.d_pk, &mut ws.d_pv, &mut self.grads);
                     b.pyramid_build_backward(&mut ws.d_pk, &mut ws.d_pv, rows, t, heads, hd, &mut ws.d_kh, &mut ws.d_qkv);
                 }
-                for s in 0..if pyramid.is_some() { 0 } else { batch } {
+                if let (Some(cs), None) = (c.band_chunk(), pyramid) {
+                    let n = 2 * cs;
+                    for s in 0..batch {
+                        for k in 0..t.div_ceil(cs) {
+                            let (ks, q, nk) = band_shape(k, cs, t);
+                            let p_off = (s * heads * t + k * cs) * n;
+                            for part in 0..aw / w {
+                                let v_off = (s * t + ks) * 6 * w + 2 * w + part * 3 * w;
+                                let d_off = (s * t + k * cs) * aw + part * w;
+                                let mut g = Gemm::new(q, nk, hd, false, true).ld(aw, 6 * w, n).offsets(d_off, v_off, p_off).batched(heads, hd, hd, t * n);
+                                if part > 0 {
+                                    g = g.accumulate();
+                                }
+                                b.gemm(&g, &ws.d_att, &a.qkv, &mut ws.d_probs);
+                                // Overlapping key ranges of neighbouring chunks: dV is summed (d_qkv starts at 0).
+                                let g = Gemm::new(nk, hd, q, true, false).ld(n, aw, 6 * w).offsets(p_off, d_off, v_off).batched(heads, t * n, hd, hd).accumulate();
+                                b.gemm(&g, &a.probs, &ws.d_att, &mut ws.d_qkv);
+                            }
+                        }
+                    }
+                }
+                for s in 0..if pyramid.is_some() || c.band_chunk().is_some() { 0 } else { batch } {
                     for part in 0..aw / w {
                         // dP = sum over parts of d_att V^T, dV = P^T d_att (V = Re(V), and Im(V) with complex values).
                         let v_off = s * t * 6 * w + 2 * w + part * 3 * w;
@@ -1963,6 +2035,8 @@ impl<B: Backend> Model<B> {
                     b.normalize_window_backward(&a.probs, &a.hsum, &mut ws.d_probs, batch * heads, t, c.window);
                     let bufs = HedgehogGrads { d_phq: &mut ws.d_phq, d_phk: &mut ws.d_phk, d_hu: &mut ws.d_hu, block_grad: &mut self.block_grad, grads: &mut self.grads, d_qh: &mut ws.d_qh, d_kh: &mut ws.d_kh };
                     Self::hedgehog_backward(b, &c, &lo, blk, rows, batch, &a.qh, &a.kh, &a.phq, &a.phk, &ws.d_probs, bufs);
+                } else if let Some(cs) = c.band_chunk() {
+                    b.softmax_band_backward(&a.probs, &mut ws.d_probs, batch * heads * t, 2 * cs);
                 } else {
                     b.softmax_window_backward(&a.probs, &mut ws.d_probs, batch * heads, t);
                 }
@@ -1971,7 +2045,21 @@ impl<B: Backend> Model<B> {
                 } else if c.hermitian_scores {
                     // d[qr|qi] = scale dS [kr|ki], d[kr|ki] = scale dS^T [qr|qi] (head-planar).
                     let hscale = 1.0 / ((2.0 * hd as f64).sqrt() + 1e-12) as f32;
-                    for s in 0..batch {
+                    if let Some(cs) = c.band_chunk() {
+                        let n = 2 * cs;
+                        b.fill(&mut ws.d_kh, 0, rows * 2 * w, 0.0);
+                        for s in 0..batch {
+                            for k in 0..t.div_ceil(cs) {
+                                let (ks, q, nk) = band_shape(k, cs, t);
+                                let p_off = (s * heads * t + k * cs) * n;
+                                let g = Gemm::new(q, 2 * hd, nk, false, false).ld(n, 2 * w, 2 * w).offsets(p_off, (s * t + ks) * 2 * w, (s * t + k * cs) * 2 * w).batched(heads, t * n, 2 * hd, 2 * hd).alpha(hscale);
+                                b.gemm(&g, &ws.d_probs, &a.kh, &mut ws.d_qh);
+                                let g = Gemm::new(nk, 2 * hd, q, true, false).ld(n, 2 * w, 2 * w).offsets(p_off, (s * t + k * cs) * 2 * w, (s * t + ks) * 2 * w).batched(heads, t * n, 2 * hd, 2 * hd).alpha(hscale).accumulate();
+                                b.gemm(&g, &ws.d_probs, &a.qh, &mut ws.d_kh);
+                            }
+                        }
+                    }
+                    for s in 0..if c.band_chunk().is_some() { 0 } else { batch } {
                         let g = Gemm::new(t, 2 * hd, t, false, false).ld(t, 2 * w, 2 * w).offsets(s * heads * t * t, s * t * 2 * w, s * t * 2 * w).batched(heads, t * t, 2 * hd, 2 * hd).alpha(hscale);
                         b.gemm(&g, &ws.d_probs, &a.kh, &mut ws.d_qh);
                         let g = Gemm::new(t, 2 * hd, t, true, false).ld(t, 2 * w, 2 * w).offsets(s * heads * t * t, s * t * 2 * w, s * t * 2 * w).batched(heads, t * t, 2 * hd, 2 * hd).alpha(hscale);

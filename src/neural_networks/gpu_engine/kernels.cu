@@ -240,6 +240,31 @@ extern "C" __global__ void softmax_window(float* s, i64 t, i64 window) {
     for (i64 j = threadIdx.x; j < t; j += blockDim.x) v[j] *= inv;
 }
 
+// Band attention: one block per row of n = 2 chunk scores; column jj is key ks + jj, ks = (max(i / chunk, 1) - 1) chunk.
+extern "C" __global__ void softmax_band(float* s, i64 n, i64 t, i64 chunk, i64 window) {
+    __shared__ float shared[32];
+    i64 row = blockIdx.x, i = row % t;
+    i64 c = i / chunk;
+    i64 ks = (c > 1 ? c - 1 : 0) * chunk;
+    float* v = s + row * n;
+    float m = NEG_INF;
+    for (i64 jj = threadIdx.x; jj < n; jj += blockDim.x) {
+        i64 j = ks + jj;
+        if (j <= i && j + window >= i) m = fmaxf(m, v[jj]);
+    }
+    m = block_max(m, shared);
+    float sum = 0.0f;
+    for (i64 jj = threadIdx.x; jj < n; jj += blockDim.x) {
+        i64 j = ks + jj;
+        float e = (j <= i && j + window >= i) ? expf(v[jj] - m) : 0.0f;
+        v[jj] = e;
+        sum += e;
+    }
+    sum = block_sum(sum, shared);
+    float inv = 1.0f / sum;
+    for (i64 jj = threadIdx.x; jj < n; jj += blockDim.x) v[jj] *= inv;
+}
+
 extern "C" __global__ void softmax_window_backward(const float* p, float* dp, i64 t) {
     __shared__ float shared[32];
     i64 row = blockIdx.x;

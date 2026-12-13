@@ -1143,3 +1143,21 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
    Koordinaten aus Einbettungen (torus_gptneox.bin).
    Zum Namen: die ursprüngliche Idee (12c oben) waren drei Kreise mit von-Mises-Verteilung. Gebaut ist ein
    K × K × K-Gitter; die Kreis-Geometrie wird nicht benutzt, jede Koordinate ist eine normale Klasse.
+
+12h. Band-Attention (gebaut 13.12.2026, auf Wunsch des Nutzers: Attention linear statt quadratisch)
+   Problem: bayes-triple (Fenster W = 512) rechnete bisher alle T x T Scores pro Kopf und maskierte danach alles
+   außerhalb des Fensters weg. Speicher und Rechenzeit wachsen quadratisch; 32k Token wären unmöglich
+   (4 Köpfe x 32768² x 4 Byte = 16 GB pro Schicht).
+   Lösung (gleiche Mathematik, andere Reihenfolge): die Folge wird in Blöcke zu C = W Anfragen geteilt.
+   Block k (Positionen kC .. kC+C-1) braucht nur die Schlüssel ab ks = (max(k,1)-1)·C, also höchstens 2C Stück:
+       S_k = Q_k · K[ks .. ks+2C)^H / sqrt(2 hd)        (C x 2C statt C x T, eine Matrixmultiplikation)
+       P_k = softmax über die sichtbaren Spalten j mit i-W <= j <= i (sonst 0)   (Kernel softmax_band)
+       O_k = P_k · V[ks .. ks+2C)                         (C x hd)
+   Gewichtsspeicher pro Kopf: T x 2W statt T x T. Bei T = 16384, W = 512: 32x weniger, Kosten linear in T.
+   Rückwärts: dP, dV, dQ, dK blockweise; überlappende Schlüsselbereiche benachbarter Blöcke werden aufsummiert.
+   Der letzte Block darf kürzer sein (beliebige Länge, auch bei der Generierung).
+   Aktiv automatisch, wenn hermitian_scores, kein hedgehog, keine Pyramide und W < T (Methode band_chunk).
+   dense_attention = true erzwingt den alten Weg (nur für Vergleiche).
+   Test band_attention_equals_the_dense_window_attention: Loss, alle Gradienten und Logits identisch zum alten
+   Weg (T = 16, 10, 6, 12; mit und ohne Bayes-Schichten), plus Gradiententest (check_architecture).
+   Nächster Schritt: bayes-triple bei T = 8192 und 16384 auf der T4 trainieren.

@@ -7,7 +7,7 @@ use super::{
 };
 
 fn tiny() -> EngineConfig {
-    EngineConfig { vocab_size: 40, width: 32, layers: 2, heads: 2, ffn_hidden: 24, window: 3, seq_len: 8, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: crate::neural_networks::gpu_engine::model::BayesLayers::None, bayes_delta: false, pyramid_blocks: 0, factorized_head: false, torus_head: false, torus_frequent: 0, torus_first_scale: 0, real: false, tokenizer: String::new() }
+    EngineConfig { vocab_size: 40, width: 32, layers: 2, heads: 2, ffn_hidden: 24, window: 3, seq_len: 8, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: crate::neural_networks::gpu_engine::model::BayesLayers::None, bayes_delta: false, pyramid_blocks: 0, factorized_head: false, torus_head: false, torus_frequent: 0, torus_first_scale: 0, dense_attention: false, real: false, tokenizer: String::new() }
 }
 
 fn real_tiny(window: usize) -> EngineConfig {
@@ -353,6 +353,36 @@ fn every_architecture_variant_has_exact_gradients() {
     for window in [3, 8] {
         check_architecture(real_tiny(window));
     }
+}
+
+#[test]
+fn band_attention_equals_the_dense_window_attention() {
+    use super::backend::Backend;
+    use super::model::BayesLayers;
+    let all = EngineConfig { complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: true, attention_output: true, rms_norm: true, scaled_init: true, tied_head: true, ..tiny() };
+    // Window 4: seq 16 (4 chunks), seq 10 (a short last chunk), seq 6 (fewer than 2 chunks of keys); with Bayes.
+    for (seq_len, window, layers, bayes_layers) in [(16, 4, 2, BayesLayers::None), (10, 4, 2, BayesLayers::None), (6, 4, 2, BayesLayers::None), (12, 3, 3, BayesLayers::Triple)] {
+        let band = EngineConfig { seq_len, window, layers, bayes_layers, ..all.clone() };
+        assert_eq!(band.band_chunk(), Some(window));
+        let dense = EngineConfig { dense_attention: true, ..band.clone() };
+        let window_ids = windows(&band, 2, 5);
+        let mut a = Model::new(CpuBackend, band.clone(), 3);
+        let mut b = Model::from_parameters(CpuBackend, dense, &CpuBackend.download(&a.params));
+        a.zero_grads();
+        b.zero_grads();
+        let (la, lb) = (a.forward_backward(&window_ids, true, 1.0), b.forward_backward(&window_ids, true, 1.0));
+        assert!((la - lb).abs() < 1e-5, "seq {seq_len}: band loss {la} vs dense {lb}");
+        let (ga, gb) = (CpuBackend.download(&a.grads), CpuBackend.download(&b.grads));
+        let max = gb.iter().fold(0.0f32, |m, g| m.max(g.abs()));
+        let diff = ga.iter().zip(&gb).fold(0.0f32, |m, (x, y)| m.max((x - y).abs()));
+        assert!(diff <= 1e-4 * max.max(1e-3), "seq {seq_len}: gradients differ by {diff} (max {max})");
+        // Generation (shorter contexts, other chunk shapes) gives the same logits.
+        for p in [2, 5, seq_len - 1] {
+            let (x, y) = (a.next_token_logits(&window_ids[..=p]), b.next_token_logits(&window_ids[..=p]));
+            assert!(x.iter().zip(&y).all(|(x, y)| (x - y).abs() < 1e-4), "seq {seq_len}, context {p}: logits differ");
+        }
+    }
+    check_architecture(EngineConfig { seq_len: 10, window: 4, bayes_layers: BayesLayers::Triple, layers: 3, ..all });
 }
 
 #[test]
@@ -1112,7 +1142,7 @@ mod cuda_backend {
     /// Loss and every gradient of the CUDA backend against the CPU backend (same parameters, same batch).
     /// `grad_scale` is the loss scale of the GPU pass (as in training with f16 GEMMs); its gradients are divided by it.
     fn compare(precision: Precision, tolerance: f64, grad_scale: f32) {
-        let rm = EngineConfig { vocab_size: 300, width: 64, layers: 2, heads: 4, ffn_hidden: 96, window: 5, seq_len: 32, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: crate::neural_networks::gpu_engine::model::BayesLayers::None, bayes_delta: false, pyramid_blocks: 0, factorized_head: false, torus_head: false, torus_frequent: 0, torus_first_scale: 0, real: false, tokenizer: String::new() };
+        let rm = EngineConfig { vocab_size: 300, width: 64, layers: 2, heads: 4, ffn_hidden: 96, window: 5, seq_len: 32, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: crate::neural_networks::gpu_engine::model::BayesLayers::None, bayes_delta: false, pyramid_blocks: 0, factorized_head: false, torus_head: false, torus_frequent: 0, torus_first_scale: 0, dense_attention: false, real: false, tokenizer: String::new() };
         let new = EngineConfig { window: 32, complex_values: true, standard_residual: true, standard_rope: true, ..rm.clone() };
         let real = EngineConfig { width: 48, heads: 4, ffn_hidden: 80, real: true, ..new.clone() };
         let herm_wo = EngineConfig { hermitian_scores: true, attention_output: true, ..new.clone() };

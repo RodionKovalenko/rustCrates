@@ -19,7 +19,7 @@ pub const KERNELS: &str = include_str!("kernels.cu");
 
 const KERNEL_NAMES: &[&str] = &[
     "fill", "copy", "axpy", "scale", "sum_squares", "to_half", "build_block", "fold_block_grad", "add_row_vector", "column_sums", "layer_norm",
-    "layer_norm_backward", "rope_to_heads", "rope_from_heads", "softmax_window", "softmax_window_backward", "normalize_window", "normalize_window_backward", "attention_distill", "hedgehog_features", "hedgehog_features_backward", "attention_residual", "real_part_scaled",
+    "layer_norm_backward", "rope_to_heads", "rope_from_heads", "softmax_window", "softmax_window_backward", "softmax_band", "softmax_band_backward", "normalize_window", "normalize_window_backward", "attention_distill", "hedgehog_features", "hedgehog_features_backward", "attention_residual", "real_part_scaled",
     "gated", "gated_backward", "leaky_residual", "leaky_residual_backward", "cross_entropy", "embed", "embed_backward", "adamw",
     "rms_norm", "rms_norm_backward", "swiglu", "swiglu_backward", "rope_rows", "wavelet_conv", "wavelet_conv_backward_input", "wavelet_conv_backward_taps",
     "wavelet_conv_backward_gates", "head_norm", "head_norm_backward", "phase_rotate", "bayes_fwd_local", "bayes_fwd_carry", "bayes_fwd_start", "bayes_bwd_local", "bayes_bwd_carry", "bayes_bwd_chunks", "bayes_delta_fwd", "bayes_delta_bwd", "pyramid_build_level", "pyramid_build_level_backward", "pyramid_attn_fwd", "pyramid_attn_bwd",
@@ -319,6 +319,16 @@ impl Backend for CudaBackend {
     fn softmax_window(&self, s: &mut CudaSlice<f32>, groups: usize, t: usize, window: usize) {
         let (tt, ww) = (t as i64, window as i64);
         unsafe { self.stream.launch_builder(self.f("softmax_window")).arg(s).arg(&tt).arg(&ww).launch(per_row(groups * t)) }.expect("softmax_window");
+    }
+
+    fn softmax_band(&self, s: &mut CudaSlice<f32>, rows: usize, n: usize, t: usize, chunk: usize, window: usize) {
+        let (nn, tt, cc, ww) = (n as i64, t as i64, chunk as i64, window as i64);
+        unsafe { self.stream.launch_builder(self.f("softmax_band")).arg(s).arg(&nn).arg(&tt).arg(&cc).arg(&ww).launch(per_row(rows)) }.expect("softmax_band");
+    }
+
+    fn softmax_band_backward(&self, p: &CudaSlice<f32>, dp: &mut CudaSlice<f32>, rows: usize, n: usize) {
+        let nn = n as i64;
+        unsafe { self.stream.launch_builder(self.f("softmax_window_backward")).arg(p).arg(dp).arg(&nn).launch(per_row(rows)) }.expect("softmax_band_backward");
     }
 
     fn softmax_window_backward(&self, p: &CudaSlice<f32>, dp: &mut CudaSlice<f32>, groups: usize, t: usize) {

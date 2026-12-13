@@ -388,6 +388,32 @@ impl Backend for CpuBackend {
         });
     }
 
+    fn softmax_band(&self, s: &mut Vec<f32>, rows: usize, n: usize, t: usize, chunk: usize, window: usize) {
+        s[..rows * n].par_chunks_mut(n).enumerate().for_each(|(row, values)| {
+            let i = row % t;
+            let ks = (i / chunk).max(1).saturating_sub(1) * chunk;
+            let visible = |jj: usize| {
+                let j = ks + jj;
+                j <= i && j + window >= i
+            };
+            let max = (0..n).filter(|&jj| visible(jj)).fold(f32::NEG_INFINITY, |m, jj| m.max(values[jj]));
+            let mut sum = 0.0f32;
+            for (jj, v) in values.iter_mut().enumerate() {
+                *v = if visible(jj) { (*v - max).exp() } else { 0.0 };
+                sum += *v;
+            }
+            values.iter_mut().for_each(|v| *v /= sum);
+        });
+    }
+
+    fn softmax_band_backward(&self, p: &Vec<f32>, dp: &mut Vec<f32>, rows: usize, n: usize) {
+        dp[..rows * n].par_chunks_mut(n).enumerate().for_each(|(row, d)| {
+            let pr = &p[row * n..(row + 1) * n];
+            let dot: f32 = pr.iter().zip(d.iter()).map(|(p, d)| p * d).sum();
+            d.iter_mut().zip(pr).for_each(|(d, p)| *d = p * (*d - dot));
+        });
+    }
+
     fn softmax_window_backward(&self, p: &Vec<f32>, dp: &mut Vec<f32>, groups: usize, t: usize) {
         dp[..groups * t * t].par_chunks_mut(t).enumerate().for_each(|(row, d)| {
             let pr = &p[row * t..(row + 1) * t];
