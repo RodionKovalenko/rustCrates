@@ -1117,6 +1117,17 @@ mod cuda_backend {
     use super::*;
     use crate::neural_networks::gpu_engine::cuda::{compile_kernels, CudaBackend, Precision};
 
+    /// Every kernel the backend loads by name is defined in kernels.cu (a missing one fails only on a GPU).
+    #[test]
+    fn every_loaded_kernel_is_defined() {
+        let source = include_str!("kernels.cu");
+        // Kernel definitions: `__global__ void [__launch_bounds__(..)] name(`.
+        let defined: Vec<&str> = source.split("__global__ void").skip(1).filter_map(|rest| rest.split('(').map(str::trim).find(|w| !w.is_empty() && !w.ends_with("__launch_bounds__")).and_then(|w| w.split_whitespace().last())).collect();
+        for name in super::super::cuda::KERNEL_NAMES {
+            assert!(defined.contains(name), "kernel {name} is not defined in kernels.cu");
+        }
+    }
+
     /// Needs only the NVRTC library, no GPU.
     #[test]
     fn kernels_compile_with_nvrtc() {

@@ -17,9 +17,9 @@ use super::backend::{Rope, Backend, Gemm, DISTILL_FLOOR};
 
 pub const KERNELS: &str = include_str!("kernels.cu");
 
-const KERNEL_NAMES: &[&str] = &[
+pub(crate) const KERNEL_NAMES: &[&str] = &[
     "fill", "copy", "axpy", "scale", "sum_squares", "to_half", "build_block", "fold_block_grad", "add_row_vector", "column_sums", "layer_norm",
-    "layer_norm_backward", "rope_to_heads", "rope_from_heads", "softmax_window", "softmax_window_backward", "softmax_band", "softmax_band_backward", "normalize_window", "normalize_window_backward", "attention_distill", "hedgehog_features", "hedgehog_features_backward", "attention_residual", "real_part_scaled",
+    "layer_norm_backward", "rope_to_heads", "rope_from_heads", "softmax_window", "softmax_window_backward", "softmax_band", "normalize_window", "normalize_window_backward", "attention_distill", "hedgehog_features", "hedgehog_features_backward", "attention_residual", "real_part_scaled",
     "gated", "gated_backward", "leaky_residual", "leaky_residual_backward", "cross_entropy", "embed", "embed_backward", "adamw",
     "rms_norm", "rms_norm_backward", "swiglu", "swiglu_backward", "rope_rows", "wavelet_conv", "wavelet_conv_backward_input", "wavelet_conv_backward_taps",
     "wavelet_conv_backward_gates", "head_norm", "head_norm_backward", "phase_rotate", "bayes_fwd_local", "bayes_fwd_carry", "bayes_fwd_start", "bayes_bwd_local", "bayes_bwd_carry", "bayes_bwd_chunks", "bayes_delta_fwd", "bayes_delta_bwd", "pyramid_build_level", "pyramid_build_level_backward", "pyramid_attn_fwd", "pyramid_attn_bwd",
