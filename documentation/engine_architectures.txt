@@ -1168,6 +1168,13 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
      Puffer und werden im Rückwärtsschritt neu berechnet (eine GEMM mehr pro Schicht). Automatisch ab 16384
      Token pro Micro-Batch, RECOMPUTE_FFN=0/1 überschreibt. Test: Loss und Gradienten bitgleich.
    Schätzung bayes-triple, 16384 Token: vorher ~16 GB Aktivierungen, jetzt ~8 GB.
+   Ergebnis Kaggle (14.12.2026), bayes-triple, Fenster 512 mit Band-Attention, LR 6e-4, Zeitlimit 2,2 h:
+     Länge    Batch   Schritte   Tokens     Tokens/s   Val-Loss
+     8192     1       6195       50,7 M     6.400      3,076
+     16384    1       2663       43,4 M     5.580      3,056   (läuft ohne Speicherfehler, recompute_ffn aktiv)
+     Loss nach Position bei 16384: 0-256 3,15 | 256-512 3,07 | 512-1k 3,08 | 1-2k 2,96 | 2-4k 3,17 | 4-8k 3,01 |
+     8-16k 3,06. Die Folge ist lang, die Positionsbereiche sind daher verrauscht (wenige Folgen); ein klarer
+     Gewinn aus dem Kontext jenseits von 2k ist nicht zu sehen. Mit weniger Tokens etwas besser als 8192.
 
 12i. MQAR-Abruftest, Runde 3 (14.12.2026, CPU, engine-recall)
   Aufbau: Vokabular 96, 8 Schlüssel-Wert-Paare an zufälliger Stelle, am Ende wird die Hälfte der Schlüssel
