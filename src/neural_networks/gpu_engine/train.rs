@@ -285,6 +285,13 @@ pub fn pretrain<B: Backend>(backend: B, settings: &EngineTrainSettings) -> Resul
     let (params_total, layer_params) = model.layout.parameter_counts();
     println!("{:.1} M parameters ({:.1} M in the transformer layers)", params_total as f64 / 1e6, layer_params as f64 / 1e6);
 
+    // Long sequences: recompute the FFN activations in the backward pass instead of keeping them for every layer
+    // (RECOMPUTE_FFN=0/1 overrides; by default from 16384 tokens per micro-batch).
+    let micro_rows = settings.micro_batch.clamp(1, settings.batch_size) * model.config.seq_len;
+    model.recompute_ffn = std::env::var("RECOMPUTE_FFN").ok().map_or(micro_rows >= 16384, |v| v == "1");
+    if model.recompute_ffn {
+        println!("FFN activations are recomputed in the backward pass ({micro_rows} tokens per micro-batch)");
+    }
     let len = model.config.seq_len + 1;
     if resume {
         let start = validation_loss(&mut model, &val, settings.micro_batch.clamp(1, settings.batch_size), settings.eval_batches * settings.batch_size);

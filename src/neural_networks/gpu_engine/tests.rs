@@ -386,6 +386,20 @@ fn band_attention_equals_the_dense_window_attention() {
 }
 
 #[test]
+fn recomputing_the_ffn_gives_the_same_loss_and_gradients() {
+    use super::backend::Backend;
+    use super::model::BayesLayers;
+    let config = EngineConfig { complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: true, attention_output: true, rms_norm: true, scaled_init: true, tied_head: true, seq_len: 12, window: 4, layers: 3, bayes_layers: BayesLayers::Triple, ..tiny() };
+    let ids = windows(&config, 2, 9);
+    let mut a = Model::new(CpuBackend, config.clone(), 4);
+    let mut b = Model::from_parameters(CpuBackend, config, &CpuBackend.download(&a.params));
+    b.recompute_ffn = true;
+    let (la, lb) = (a.forward_backward(&ids, true, 1.0), b.forward_backward(&ids, true, 1.0));
+    assert_eq!(la, lb);
+    assert_eq!(CpuBackend.download(&a.grads), CpuBackend.download(&b.grads));
+}
+
+#[test]
 fn old_checkpoint_configs_load_as_the_rm_architecture() {
     let old = r#"{"vocab_size": 50282, "width": 256, "layers": 12, "heads": 4, "ffn_hidden": 1024, "window": 256, "seq_len": 512}"#;
     let config: EngineConfig = serde_json::from_str(old).unwrap();

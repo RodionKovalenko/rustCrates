@@ -1161,3 +1161,10 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
    Test band_attention_equals_the_dense_window_attention: Loss, alle Gradienten und Logits identisch zum alten
    Weg (T = 16, 10, 6, 12; mit und ohne Bayes-Schichten), plus Gradiententest (check_architecture).
    Nächster Schritt: bayes-triple bei T = 8192 und 16384 auf der T4 trainieren.
+   Speicher (14.12.2026): 16384 Token liefen auf der T4 (15 GB) in "out of memory". Zwei Änderungen:
+   - Jede Schicht bekommt nur die Puffer ihres Typs (Attention / Wavelet / Bayes); vorher hatte jede Schicht
+     alle. Bei bayes-triple etwa 25 % weniger Aktivierungsspeicher.
+   - recompute_ffn: die FFN-Zwischenwerte (6 hf Zahlen pro Token und Schicht) liegen in einem gemeinsamen
+     Puffer und werden im Rückwärtsschritt neu berechnet (eine GEMM mehr pro Schicht). Automatisch ab 16384
+     Token pro Micro-Batch, RECOMPUTE_FFN=0/1 überschreibt. Test: Loss und Gradienten bitgleich.
+   Schätzung bayes-triple, 16384 Token: vorher ~16 GB Aktivierungen, jetzt ~8 GB.

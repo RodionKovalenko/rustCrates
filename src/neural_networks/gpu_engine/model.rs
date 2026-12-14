@@ -987,6 +987,9 @@ struct Workspace<B: Backend> {
     dtmp: B::Buf,
     d_out: B::Buf,
     d_gated: B::Buf,
+    /// Shared FFN activations of the current layer (only with Model::recompute_ffn; otherwise per layer).
+    ffn_hidden: B::Buf,
+    ffn_gated: B::Buf,
     d_hidden: B::Buf,
     d_att: B::Buf,
     /// Gradient of the attention output after Wo.
@@ -1087,6 +1090,9 @@ pub struct Model<B: Backend> {
     /// Hermitian scores (teacher), `forward_backward` returns the mean KL divergence of the Hedgehog weights from
     /// the softmax weights and adds only the gradients of the feature maps. Not part of the saved configuration.
     pub distill: bool,
+    /// Keep no FFN hidden activations per layer: one shared buffer, recomputed in the backward pass (one more
+    /// GEMM per layer, about 6 hf floats less per token and layer). For long sequences (see train.rs).
+    pub recompute_ffn: bool,
 }
 
 impl<B: Backend> Model<B> {
@@ -1119,7 +1125,7 @@ impl<B: Backend> Model<B> {
             .collect();
         let largest = layout.layers.iter().flat_map(Self::block_weights).map(|c| 4 * c.k * c.n).max().unwrap_or(1);
         let block_grad = backend.zeros(largest);
-        let mut model = Self { config, layout, backend, params, grads, blocks, block_grad, workspace: None, real_ws: None, distill: false };
+        let mut model = Self { config, layout, backend, params, grads, blocks, block_grad, workspace: None, real_ws: None, distill: false, recompute_ffn: false };
         model.refresh_blocks();
         model
     }
@@ -1181,7 +1187,7 @@ impl<B: Backend> Model<B> {
     fn workspace(&mut self, batch: usize) -> Workspace<B> {
         let rows = batch * self.config.seq_len;
         if let Some(ws) = self.workspace.take() {
-            if ws.rows == rows && (!self.distill || self.backend.len(&ws.hprobs) > 1) {
+            if ws.rows == rows && (!self.distill || self.backend.len(&ws.hprobs) > 1) && (self.backend.len(&ws.ffn_hidden) > 1) == self.recompute_ffn {
                 return ws;
             }
         }
@@ -1193,20 +1199,28 @@ impl<B: Backend> Model<B> {
         let mixer = c.wavelet_mixer != WaveletMixer::None || bayes;
         let hd = c.head_dim();
         let bayes_chunk = c.bayes_chunk();
+        // Each layer only gets the buffers of its own parts (attention, wavelet mixer, Bayes recurrence): in the
+        // mixed models (e.g. bayes-triple) a layer has one of them, and the activations of all layers are kept for
+        // the backward pass, so this is about a quarter of the memory per token.
         let layers = (0..c.layers)
-            .map(|l| LayerActivations {
+            .map(|l| {
+                // The real-valued residual (attention_residual) reads att in every layer.
+                let attention = c.layer_has_attention(l) || !c.complex_values;
+                let bayes = c.layer_has_bayes(l);
+                let mixer = c.layer_has_mixer(l) || bayes;
+                LayerActivations {
                 input: z(rows * 2 * w),
                 h1: z(rows * 2 * w),
                 stats1: z(rows * 3),
-                qkv: z(rows * 6 * w),
-                qh: z(rows * 2 * w),
-                kh: z(rows * 2 * w),
-                qraw: z(if c.qk_norm { rows * 2 * w } else { 1 }),
-                kraw: z(if c.qk_norm { rows * 2 * w } else { 1 }),
-                stats_q: z(if c.qk_norm { rows * c.heads } else { 1 }),
-                stats_k: z(if c.qk_norm { rows * c.heads } else { 1 }),
-                qr: z(rows * w),
-                kr: z(rows * w),
+                qkv: z(if attention { rows * 6 * w } else { 1 }),
+                qh: z(if attention { rows * 2 * w } else { 1 }),
+                kh: z(if attention { rows * 2 * w } else { 1 }),
+                qraw: z(if attention && c.qk_norm { rows * 2 * w } else { 1 }),
+                kraw: z(if attention && c.qk_norm { rows * 2 * w } else { 1 }),
+                stats_q: z(if attention && c.qk_norm { rows * c.heads } else { 1 }),
+                stats_k: z(if attention && c.qk_norm { rows * c.heads } else { 1 }),
+                qr: z(if attention { rows * w } else { 1 }),
+                kr: z(if attention { rows * w } else { 1 }),
                 probs: z(if c.layer_has_attention(l) && c.pyramid_blocks == 0 { batch * c.heads * t * c.attention_columns() } else { 1 }),
                 pk: z(if c.layer_has_attention(l) && c.pyramid_blocks > 0 { rows * 2 * w } else { 1 }),
                 pv: z(if c.layer_has_attention(l) && c.pyramid_blocks > 0 { rows * 2 * w } else { 1 }),
@@ -1214,11 +1228,11 @@ impl<B: Backend> Model<B> {
                 phq: z(if c.hedgehog && c.layer_has_attention(l) { rows * 4 * w } else { 1 }),
                 phk: z(if c.hedgehog && c.layer_has_attention(l) { rows * 4 * w } else { 1 }),
                 hsum: z(if c.hedgehog && c.layer_has_attention(l) { batch * c.heads * t } else { 1 }),
-                att: z(rows * c.attention_width()),
-                att_o: z(if c.attention_output { rows * 2 * w } else { 1 }),
+                att: z(if attention { rows * c.attention_width() } else { 1 }),
+                att_o: z(if attention && c.attention_output { rows * 2 * w } else { 1 }),
                 vg: z(if mixer { rows * 4 * w } else { 1 }),
                 cg: z(if mixer { rows * 4 * w } else { 1 }),
-                sel: z(if c.selective_mixer { rows * 2 * WAVELET_SCALES } else { 1 }),
+                sel: z(if mixer && c.selective_mixer { rows * 2 * WAVELET_SCALES } else { 1 }),
                 theta: z(if bayes { rows * 4 * w } else { 1 }),
                 bnorm: z(if bayes { rows * 2 * w } else { 1 }),
                 bstats: z(if bayes { rows * 3 } else { 1 }),
@@ -1228,9 +1242,10 @@ impl<B: Backend> Model<B> {
                 mid: z(rows * 2 * w),
                 h2: z(rows * 2 * w),
                 stats2: z(rows * 3),
-                hidden: z(rows * 4 * hf),
-                gated: z(rows * 2 * hf),
+                hidden: z(if self.recompute_ffn { 1 } else { rows * 4 * hf }),
+                gated: z(if self.recompute_ffn { 1 } else { rows * 2 * hf }),
                 out: z(rows * 2 * w),
+            }
             })
             .collect();
         let chunk = HEAD_CHUNK.min(rows);
@@ -1254,6 +1269,8 @@ impl<B: Backend> Model<B> {
             dtmp: z(rows * 2 * w),
             d_out: z(rows * 2 * w),
             d_gated: z(rows * 2 * hf),
+            ffn_hidden: z(if self.recompute_ffn { rows * 4 * hf } else { 1 }),
+            ffn_gated: z(if self.recompute_ffn { rows * 2 * hf } else { 1 }),
             d_hidden: z(rows * 4 * hf),
             d_att: z(rows * c.attention_width()),
             d_o: z(if c.attention_output { rows * 2 * w } else { 1 }),
@@ -1734,10 +1751,11 @@ impl<B: Backend> Model<B> {
 
         // Feed-forward.
         b.layer_norm(&a.mid, rows, w, NORM_EPSILON, !c.rms_norm, &self.params, lo.ffn_norm.gamma, lo.ffn_norm.beta, &mut a.h2, &mut a.stats2);
-        b.gemm(&Gemm::new(rows, 4 * hf, 2 * w, false, false), &a.h2, w1, &mut a.hidden);
-        b.add_row_vector(&mut a.hidden, rows, 4 * hf, &self.params, lo.b1);
-        b.gated(&a.hidden, rows, hf, &mut a.gated);
-        b.gemm(&Gemm::new(rows, 2 * w, 2 * hf, false, false), &a.gated, w2, &mut a.out);
+        let (hidden, gated) = if self.recompute_ffn { (&mut ws.ffn_hidden, &mut ws.ffn_gated) } else { (&mut a.hidden, &mut a.gated) };
+        b.gemm(&Gemm::new(rows, 4 * hf, 2 * w, false, false), &a.h2, w1, hidden);
+        b.add_row_vector(hidden, rows, 4 * hf, &self.params, lo.b1);
+        b.gated(hidden, rows, hf, gated);
+        b.gemm(&Gemm::new(rows, 2 * w, 2 * hf, false, false), gated, w2, &mut a.out);
         b.add_row_vector(&mut a.out, rows, 2 * w, &self.params, lo.b2);
     }
 
@@ -1954,8 +1972,15 @@ impl<B: Backend> Model<B> {
                 b.leaky_residual_backward(&a.out, &ws.dx, rows, w, beta, LEAKY_SLOPE, &mut ws.d_out);
             }
             b.column_sums(&ws.d_out, rows, 2 * w, &mut self.grads, lo.b2);
-            Self::linear_backward(b, &a.gated, &ws.d_out, w2, lo.w2, rows, &mut self.block_grad, &mut self.grads, &mut ws.d_gated);
-            b.gated_backward(&a.hidden, &ws.d_gated, rows, hf, &mut ws.d_hidden);
+            if self.recompute_ffn {
+                // The hidden activations of this layer again (the shared buffer holds those of another layer).
+                b.gemm(&Gemm::new(rows, 4 * hf, 2 * w, false, false), &a.h2, w1, &mut ws.ffn_hidden);
+                b.add_row_vector(&mut ws.ffn_hidden, rows, 4 * hf, &self.params, lo.b1);
+                b.gated(&ws.ffn_hidden, rows, hf, &mut ws.ffn_gated);
+            }
+            let (hidden, gated) = if self.recompute_ffn { (&ws.ffn_hidden, &ws.ffn_gated) } else { (&a.hidden, &a.gated) };
+            Self::linear_backward(b, gated, &ws.d_out, w2, lo.w2, rows, &mut self.block_grad, &mut self.grads, &mut ws.d_gated);
+            b.gated_backward(hidden, &ws.d_gated, rows, hf, &mut ws.d_hidden);
             b.column_sums(&ws.d_hidden, rows, 4 * hf, &mut self.grads, lo.b1);
             Self::linear_backward(b, &a.h2, &ws.d_hidden, w1, lo.w1, rows, &mut self.block_grad, &mut self.grads, &mut ws.dtmp);
             // d(mid) = dy + norm backward of d(h2).
