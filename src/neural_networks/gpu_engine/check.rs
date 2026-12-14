@@ -19,6 +19,12 @@ pub fn small_config(c: &EngineConfig) -> EngineConfig {
     EngineConfig { vocab_size: 300, width, heads: 4, ffn_hidden, seq_len: 32, window, pyramid_blocks, layers, torus_frequent, ..c.clone() }
 }
 
+/// Pyramid attention at the head size of the trained models (head_dim 64): a longer sequence of odd length, so that
+/// the tiled GPU kernels see several tiles, a ragged last tile, union chunks across levels and levels up to 5.
+pub fn pyramid_wide_config(c: &EngineConfig) -> Option<EngineConfig> {
+    (c.pyramid_blocks > 0).then(|| EngineConfig { width: 256, ffn_hidden: 128, seq_len: 83, window: 6, pyramid_blocks: 3, ..small_config(c) })
+}
+
 /// Result of a comparison: relative loss difference and the largest relative gradient difference (with its segment).
 pub struct Comparison {
     pub loss_cpu: f64,
@@ -75,10 +81,17 @@ pub fn gpu_check(config: &EngineConfig, tolerance: f64, distill: bool) -> Result
         "{device}: loss cpu {:.6} gpu {:.6}; largest relative gradient difference {:.2e} ({}), median {:.2e}",
         c.loss_cpu, c.loss_gpu, c.worst, c.worst_segment, c.median
     );
-    let loss_ok = (c.loss_cpu - c.loss_gpu).abs() <= tolerance * c.loss_cpu.abs();
-    if loss_ok && c.worst <= tolerance {
-        Ok(report)
-    } else {
-        Err(format!("GPU and CPU differ: {report}"))
+    let ok = |c: &Comparison| (c.loss_cpu - c.loss_gpu).abs() <= tolerance * c.loss_cpu.abs() && c.worst <= tolerance;
+    if !ok(&c) {
+        return Err(format!("GPU and CPU differ: {report}"));
     }
+    if let Some(wide) = pyramid_wide_config(config) {
+        let c = compare_backends(CudaBackend::new(0, Precision::F32)?, &wide, 1.0, distill);
+        let wide_report = format!("pyramid head_dim 64, seq 83: loss cpu {:.6} gpu {:.6}; largest relative gradient difference {:.2e} ({}), median {:.2e}", c.loss_cpu, c.loss_gpu, c.worst, c.worst_segment, c.median);
+        if !ok(&c) {
+            return Err(format!("GPU and CPU differ: {report}; {wide_report}"));
+        }
+        return Ok(format!("{report}\n{wide_report}"));
+    }
+    Ok(report)
 }

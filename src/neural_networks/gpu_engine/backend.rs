@@ -347,9 +347,10 @@ pub trait Backend {
     fn pyramid_attention(&self, qh: &Self::Buf, kh: &Self::Buf, qkv: &Self::Buf, pk: &Self::Buf, pv: &Self::Buf, rows: usize, seq_len: usize, heads: usize, hd: usize, window: usize, blocks: usize, params: &Self::Buf, bias_off: usize, scale: f32, att: &mut Self::Buf, lse: &mut Self::Buf);
     /// Backward pass of `pyramid_attention` for `d_att`: writes d_qh, ADDS the key and value gradients to `d_kh`
     /// (level 0 keys), `d_qkv` (level 0 values, V columns) and `d_pk` / `d_pv` (levels >= 1), adds the bias
-    /// gradients to `grads`. `d_kh`, `d_pk`, `d_pv` and the V columns of `d_qkv` must start at zero.
+    /// gradients to `grads`. `d_kh`, `d_pk`, `d_pv` and the V columns of `d_qkv` must start at zero. `att` is the
+    /// output of `pyramid_attention` (the GPU kernel uses Σ p dp = d_att . att per row and head).
     #[allow(clippy::too_many_arguments)]
-    fn pyramid_attention_backward(&self, qh: &Self::Buf, kh: &Self::Buf, qkv: &Self::Buf, pk: &Self::Buf, pv: &Self::Buf, lse: &Self::Buf, d_att: &Self::Buf, rows: usize, seq_len: usize, heads: usize, hd: usize, window: usize, blocks: usize, params: &Self::Buf, bias_off: usize, scale: f32, d_qh: &mut Self::Buf, d_kh: &mut Self::Buf, d_qkv: &mut Self::Buf, d_pk: &mut Self::Buf, d_pv: &mut Self::Buf, grads: &mut Self::Buf);
+    fn pyramid_attention_backward(&self, qh: &Self::Buf, kh: &Self::Buf, qkv: &Self::Buf, pk: &Self::Buf, pv: &Self::Buf, lse: &Self::Buf, att: &Self::Buf, d_att: &Self::Buf, rows: usize, seq_len: usize, heads: usize, hd: usize, window: usize, blocks: usize, params: &Self::Buf, bias_off: usize, scale: f32, d_qh: &mut Self::Buf, d_kh: &mut Self::Buf, d_qkv: &mut Self::Buf, d_pk: &mut Self::Buf, d_pv: &mut Self::Buf, grads: &mut Self::Buf);
     /// Backward pass of `pyramid_build`: pushes the gradients of every level >= 1 down to its two halves (from the top
     /// level), so that level 0 ends up in `d_kh` and the V columns of `d_qkv` (added). Overwrites `d_pk` / `d_pv`.
     #[allow(clippy::too_many_arguments)]

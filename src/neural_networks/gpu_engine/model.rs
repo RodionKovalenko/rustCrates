@@ -2013,7 +2013,7 @@ impl<B: Backend> Model<B> {
                     for buf in [&mut ws.d_kh, &mut ws.d_pk, &mut ws.d_pv] {
                         b.fill(buf, 0, rows * 2 * w, 0.0);
                     }
-                    b.pyramid_attention_backward(&a.qh, &a.kh, &a.qkv, &a.pk, &a.pv, &a.lse, &ws.d_att, rows, t, heads, hd, c.window, c.pyramid_blocks, &self.params, bias, scale, &mut ws.d_qh, &mut ws.d_kh, &mut ws.d_qkv, &mut ws.d_pk, &mut ws.d_pv, &mut self.grads);
+                    b.pyramid_attention_backward(&a.qh, &a.kh, &a.qkv, &a.pk, &a.pv, &a.lse, &a.att, &ws.d_att, rows, t, heads, hd, c.window, c.pyramid_blocks, &self.params, bias, scale, &mut ws.d_qh, &mut ws.d_kh, &mut ws.d_qkv, &mut ws.d_pk, &mut ws.d_pv, &mut self.grads);
                     b.pyramid_build_backward(&mut ws.d_pk, &mut ws.d_pv, rows, t, heads, hd, &mut ws.d_kh, &mut ws.d_qkv);
                 }
                 if let (Some(cs), None) = (c.band_chunk(), pyramid) {

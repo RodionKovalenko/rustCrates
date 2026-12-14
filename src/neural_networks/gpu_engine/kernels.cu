@@ -1295,12 +1295,22 @@ extern "C" __global__ void __launch_bounds__(1024) bayes_delta_bwd(const float* 
 // ---------------------------------------------------------------------------------------------------------------
 // Pyramid attention (see Backend::pyramid_attention). Levels >= 1 of the Haar pyramid are stored per sequence at
 // row s T + off(l) + b, off(l) = Σ_{i=1}^{l-1} floor(T / 2^i), head-planar (per head [re(hd) | im(hd)], 2w floats).
-// One block per (row, head), 128 threads (4 warps); thread 0 lists the candidates (level, buffer row) in shared
-// memory, a warp per candidate computes its dot product, threads over the 2 hd channels mix the values.
+//
+// Tiled kernels: one block per (sequence, tile of PT_Q consecutive queries, head), PT_THREADS threads. The candidates
+// of neighbouring queries are almost the same, so the block takes the union of their candidates per level (a range of
+// blocks of that level), walks it in chunks of PT_C candidates loaded once into shared memory for all PT_Q queries,
+// and masks the pairs (query, candidate) that are not candidates of that query (see pyramid_levels in backend.rs).
+// Forward: online softmax (running maximum and sum per query). Backward: dq in registers, dk / dv summed over the
+// tile's queries in shared memory and added to global memory once per tile and chunk.
 // ---------------------------------------------------------------------------------------------------------------
 
-#define PYR_MAXC 1024
-#define PYR_THREADS 128
+#define PT_Q 16
+#define PT_C 16
+#define PT_THREADS 256
+#define PT_MAXL 24
+#define PT_D 128
+#define PT_DS 129
+#define PT_PER_THREAD ((PT_Q * PT_D) / PT_THREADS)
 
 __device__ __forceinline__ i64 pyr_offset(i64 seq_len, int level) {
     i64 o = 0;
@@ -1308,53 +1318,124 @@ __device__ __forceinline__ i64 pyr_offset(i64 seq_len, int level) {
     return o;
 }
 
-// Candidates of position t of sequence s (see pyramid_levels in backend.rs); returns their number.
-__device__ int pyr_candidates(i64 seq_len, i64 s, i64 t, i64 window, i64 blocks, int* lvl, i64* row) {
-    int n = 0;
-    const i64 end = t + 1;
-    i64 lo = end > window ? (end - window) / 2 * 2 : 0;
-    for (i64 p = lo; p < end && n < PYR_MAXC; p++) {
-        lvl[n] = 0;
-        row[n++] = s * seq_len + p;
-    }
-    int level = 1;
-    while (lo > 0) {
-        const i64 size = (i64)1 << level;
-        const i64 want = blocks * size;
-        const i64 next = lo > want ? (lo - want) / (2 * size) * (2 * size) : 0;
-        const i64 base = s * seq_len + pyr_offset(seq_len, level);
-        for (i64 b = next / size; b < lo / size && n < PYR_MAXC; b++) {
-            lvl[n] = level;
-            row[n++] = base + b;
-        }
-        lo = next;
-        level++;
-    }
-    return n;
-}
-
 __device__ __forceinline__ float pyr_value(const float* qkv, const float* pv, int level, i64 row, i64 w, i64 h, i64 hd, i64 d) {
     if (level == 0) return qkv[row * 6 * w + (d < hd ? 2 * w + h * hd + d : 5 * w + h * hd + d - hd)];
     return pv[row * 2 * w + h * 2 * hd + d];
 }
 
-__device__ __forceinline__ float pyr_warp_sum(float x) {
-    for (int o = 16; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffff, x, o);
-    return x;
+// Shared state of a tile: candidate ranges [qa, qe) per query and level (level 0 in positions, levels >= 1 in
+// blocks of that level), their union per level (first block ua, count cnt, index of its first candidate pre) and
+// the buffer offsets of the levels.
+struct PyrTile {
+    int qa[PT_Q][PT_MAXL];
+    int qe[PT_Q][PT_MAXL];
+    int ua[PT_MAXL];
+    int cnt[PT_MAXL];
+    int pre[PT_MAXL];
+    i64 off[PT_MAXL];
+    int total;
+    int cl[PT_C];
+    int cb[PT_C];
+};
+
+__device__ void pyr_tile_setup(PyrTile& tl, i64 seq_len, i64 t0, i64 window, i64 blocks) {
+    const int tid = threadIdx.x;
+    if (tid < PT_Q) {
+        for (int l = 0; l < PT_MAXL; l++) tl.qa[tid][l] = tl.qe[tid][l] = 0;
+        const i64 t = t0 + tid;
+        if (t < seq_len) {
+            const i64 end = t + 1;
+            i64 lo = end > window ? (end - window) / 2 * 2 : 0;
+            tl.qa[tid][0] = (int)lo;
+            tl.qe[tid][0] = (int)end;
+            for (int level = 1; lo > 0 && level < PT_MAXL; level++) {
+                const i64 size = (i64)1 << level, want = blocks * size;
+                const i64 next = lo > want ? (lo - want) / (2 * size) * (2 * size) : 0;
+                tl.qa[tid][level] = (int)(next / size);
+                tl.qe[tid][level] = (int)(lo / size);
+                lo = next;
+            }
+        }
+    } else if (tid < PT_Q + PT_MAXL) {
+        tl.off[tid - PT_Q] = pyr_offset(seq_len, tid - PT_Q);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int n = 0;
+        for (int l = 0; l < PT_MAXL; l++) {
+            int a = 0x7fffffff, e = 0;
+            for (int q = 0; q < PT_Q; q++) {
+                if (tl.qa[q][l] < tl.qe[q][l]) {
+                    a = min(a, tl.qa[q][l]);
+                    e = max(e, tl.qe[q][l]);
+                }
+            }
+            tl.ua[l] = e > 0 ? a : 0;
+            tl.cnt[l] = e > 0 ? e - a : 0;
+            tl.pre[l] = n;
+            n += tl.cnt[l];
+        }
+        tl.total = n;
+    }
+    __syncthreads();
 }
 
-// Block (PYR_THREADS) reduction: max (op 1) or sum (op 0); every thread gets the result.
-__device__ float pyr_block_reduce(float x, int op, float* tmp) {
-    for (int o = 16; o > 0; o >>= 1) {
+// Level and block of the candidates c0 .. c0 + PT_C - 1 of the union (level -1 past the end); then a barrier.
+__device__ void pyr_tile_chunk(PyrTile& tl, int c0) {
+    const int tid = threadIdx.x;
+    if (tid < PT_C) {
+        const int idx = c0 + tid;
+        int lvl = -1, b = 0;
+        if (idx < tl.total) {
+            for (int l = 0; l < PT_MAXL; l++) {
+                if (idx >= tl.pre[l] && idx < tl.pre[l] + tl.cnt[l]) {
+                    lvl = l;
+                    b = tl.ua[l] + idx - tl.pre[l];
+                    break;
+                }
+            }
+        }
+        tl.cl[tid] = lvl;
+        tl.cb[tid] = b;
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ bool pyr_tile_valid(const PyrTile& tl, int q, int c) {
+    const int l = tl.cl[c];
+    return l >= 0 && tl.qa[q][l] <= tl.cb[c] && tl.cb[c] < tl.qe[q][l];
+}
+
+// Buffer row of candidate c of the current chunk (level 0: the token row; else the pyramid row).
+__device__ __forceinline__ i64 pyr_tile_row(const PyrTile& tl, i64 s, i64 seq_len, int c) {
+    const int l = tl.cl[c];
+    return s * seq_len + (l == 0 ? 0 : tl.off[l]) + tl.cb[c];
+}
+
+// Keys and values of the current chunk into ks / vs (zero past the end of the union); then a barrier.
+__device__ void pyr_tile_load(const PyrTile& tl, const float* kh, const float* qkv, const float* pk, const float* pv, i64 s, i64 seq_len, i64 w, i64 h, i64 hd, float (*ks)[PT_DS], float (*vs)[PT_DS]) {
+    const int d2 = (int)(2 * hd);
+    for (int i = threadIdx.x; i < PT_C * d2; i += PT_THREADS) {
+        const int c = i / d2, d = i % d2, l = tl.cl[c];
+        float k = 0.0f, v = 0.0f;
+        if (l >= 0) {
+            const i64 row = pyr_tile_row(tl, s, seq_len, c);
+            k = (l == 0 ? kh : pk)[row * 2 * w + h * d2 + d];
+            v = pyr_value(qkv, pv, l, row, w, h, hd, d);
+        }
+        ks[c][d] = k;
+        vs[c][d] = v;
+    }
+    __syncthreads();
+}
+
+// Sum (op 0) or maximum (op 1) over the 16 lanes of a half warp.
+__device__ __forceinline__ float pyr_half_reduce(float x, int op) {
+    for (int o = 8; o > 0; o >>= 1) {
         const float y = __shfl_xor_sync(0xffffffff, x, o);
         x = op ? fmaxf(x, y) : x + y;
     }
-    __syncthreads();
-    if ((threadIdx.x & 31) == 0) tmp[threadIdx.x >> 5] = x;
-    __syncthreads();
-    float r = tmp[0];
-    for (int i = 1; i < PYR_THREADS / 32; i++) r = op ? fmaxf(r, tmp[i]) : r + tmp[i];
-    return r;
+    return x;
 }
 
 extern "C" __global__ void pyramid_build_level(const float* kh, const float* qkv, float* pk, float* pv, i64 seqs, i64 seq_len, i64 heads, i64 hd, i64 level) {
@@ -1401,110 +1482,188 @@ extern "C" __global__ void pyramid_build_level_backward(float* d_pk, float* d_pv
     }
 }
 
-extern "C" __global__ void pyramid_attn_fwd(const float* qh, const float* kh, const float* qkv, const float* pk, const float* pv, i64 seq_len, i64 heads, i64 hd, i64 window, i64 blocks, const float* params, i64 bias_off, float scale, float* att, float* lse) {
-    __shared__ int lvl[PYR_MAXC];
-    __shared__ i64 crow[PYR_MAXC];
-    __shared__ float sc[PYR_MAXC];
-    __shared__ float q[128];
-    __shared__ float tmp[32];
-    __shared__ int count;
-    const i64 r = blockIdx.x / heads, h = blockIdx.x % heads, w = heads * hd, s = r / seq_len, t = r % seq_len;
-    if (threadIdx.x == 0) count = pyr_candidates(seq_len, s, t, window, blocks, lvl, crow);
-    for (i64 d = threadIdx.x; d < 2 * hd; d += blockDim.x) q[d] = qh[r * 2 * w + h * 2 * hd + d];
-    __syncthreads();
-    const int n = count, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const float a = params[bias_off + h], cb = params[bias_off + heads + h];
-    for (int c = warp; c < n; c += PYR_THREADS / 32) {
-        const float* key = (lvl[c] == 0 ? kh : pk) + crow[c] * 2 * w + h * 2 * hd;
-        float dot = 0.0f;
-        for (i64 d = lane; d < 2 * hd; d += 32) dot += q[d] * key[d];
-        dot = pyr_warp_sum(dot);
-        if (lane == 0) sc[c] = scale * dot + (0.69314718f + a) * lvl[c] + (lvl[c] > 0 ? cb : 0.0f);
+// Tiled forward pass: grid (sequences x tiles x heads), PT_THREADS threads; thread = (query q = tid / 16, candidate
+// c = tid % 16) for the scores, (query, channel) pairs for the output.
+extern "C" __global__ void __launch_bounds__(PT_THREADS) pyramid_tile_fwd(const float* qh, const float* kh, const float* qkv, const float* pk, const float* pv, i64 seq_len, i64 heads, i64 hd, i64 window, i64 blocks, const float* params, i64 bias_off, float scale, float* att, float* lse) {
+    __shared__ PyrTile tl;
+    __shared__ float qs[PT_Q][PT_DS];
+    __shared__ float ks[PT_C][PT_DS];
+    __shared__ float vs[PT_C][PT_DS];
+    __shared__ float ps[PT_Q][PT_C + 1];
+    __shared__ float ms[PT_Q], ls[PT_Q], al[PT_Q];
+    const i64 tiles = (seq_len + PT_Q - 1) / PT_Q, h = blockIdx.x % heads, st = blockIdx.x / heads;
+    const i64 s = st / tiles, t0 = (st % tiles) * PT_Q, w = heads * hd;
+    const int tid = threadIdx.x, d2 = (int)(2 * hd), q = tid / PT_C, c = tid % PT_C;
+    pyr_tile_setup(tl, seq_len, t0, window, blocks);
+    for (int i = tid; i < PT_Q * d2; i += PT_THREADS) {
+        const int qq = i / d2, d = i % d2;
+        qs[qq][d] = t0 + qq < seq_len ? qh[(s * seq_len + t0 + qq) * 2 * w + h * d2 + d] : 0.0f;
     }
-    __syncthreads();
-    float m = -3.0e38f;
-    for (int c = threadIdx.x; c < n; c += blockDim.x) m = fmaxf(m, sc[c]);
-    m = pyr_block_reduce(m, 1, tmp);
-    float sum = 0.0f;
-    for (int c = threadIdx.x; c < n; c += blockDim.x) sum += __expf(sc[c] - m);
-    sum = pyr_block_reduce(sum, 0, tmp);
-    __syncthreads();
-    for (int c = threadIdx.x; c < n; c += blockDim.x) sc[c] = __expf(sc[c] - m) / sum;
-    __syncthreads();
-    for (i64 d = threadIdx.x; d < 2 * hd; d += blockDim.x) {
-        float acc = 0.0f;
-        for (int c = 0; c < n; c++) acc += sc[c] * pyr_value(qkv, pv, lvl[c], crow[c], w, h, hd, d);
-        att[r * 2 * w + (d < hd ? h * hd + d : w + h * hd + d - hd)] = acc;
+    if (tid < PT_Q) {
+        ms[tid] = -3.0e38f;
+        ls[tid] = 0.0f;
     }
-    if (threadIdx.x == 0) lse[r * heads + h] = m + logf(sum);
-}
-
-extern "C" __global__ void pyramid_attn_bwd(const float* qh, const float* kh, const float* qkv, const float* pk, const float* pv, const float* lse, const float* d_att, i64 seq_len, i64 heads, i64 hd, i64 window, i64 blocks, const float* params, i64 bias_off, float scale, float* d_qh, float* d_kh, float* d_qkv, float* d_pk, float* d_pv, float* grads) {
-    __shared__ int lvl[PYR_MAXC];
-    __shared__ i64 crow[PYR_MAXC];
-    __shared__ float pr[PYR_MAXC], dp[PYR_MAXC];
-    __shared__ float q[128], dout[128];
-    __shared__ float tmp[32];
-    __shared__ int count;
-    const i64 r = blockIdx.x / heads, h = blockIdx.x % heads, w = heads * hd, s = r / seq_len, t = r % seq_len;
-    if (threadIdx.x == 0) count = pyr_candidates(seq_len, s, t, window, blocks, lvl, crow);
-    for (i64 d = threadIdx.x; d < 2 * hd; d += blockDim.x) {
-        q[d] = qh[r * 2 * w + h * 2 * hd + d];
-        dout[d] = d_att[r * 2 * w + (d < hd ? h * hd + d : w + h * hd + d - hd)];
-    }
+    const float a = params[bias_off + h], cbias = params[bias_off + heads + h];
+    float o[PT_PER_THREAD];
+    for (int i = 0; i < PT_PER_THREAD; i++) o[i] = 0.0f;
     __syncthreads();
-    const int n = count, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const float a = params[bias_off + h], cb = params[bias_off + heads + h], l = lse[r * heads + h];
-    for (int c = warp; c < n; c += PYR_THREADS / 32) {
-        const float* key = (lvl[c] == 0 ? kh : pk) + crow[c] * 2 * w + h * 2 * hd;
-        float dot = 0.0f, g = 0.0f;
-        for (i64 d = lane; d < 2 * hd; d += 32) {
-            dot += q[d] * key[d];
-            g += dout[d] * pyr_value(qkv, pv, lvl[c], crow[c], w, h, hd, d);
+    for (int c0 = 0; c0 < tl.total; c0 += PT_C) {
+        pyr_tile_chunk(tl, c0);
+        pyr_tile_load(tl, kh, qkv, pk, pv, s, seq_len, w, h, hd, ks, vs);
+        const bool ok = pyr_tile_valid(tl, q, c);
+        float sc = __int_as_float(0xff800000);
+        if (ok) {
+            float dot = 0.0f;
+            for (int d = 0; d < d2; d++) dot += qs[q][d] * ks[c][d];
+            const int l = tl.cl[c];
+            sc = scale * dot + (0.69314718f + a) * l + (l > 0 ? cbias : 0.0f);
         }
-        dot = pyr_warp_sum(dot);
-        g = pyr_warp_sum(g);
-        if (lane == 0) {
-            pr[c] = __expf(scale * dot + (0.69314718f + a) * lvl[c] + (lvl[c] > 0 ? cb : 0.0f) - l);
-            dp[c] = g;
+        const float mold = ms[q], mnew = fmaxf(mold, pyr_half_reduce(sc, 1));
+        const float p = ok ? __expf(sc - mnew) : 0.0f;
+        const float sum = pyr_half_reduce(p, 0), alpha = __expf(mold - mnew);
+        ps[q][c] = p;
+        __syncthreads();
+        if (c == 0) {
+            ms[q] = mnew;
+            ls[q] = ls[q] * alpha + sum;
+            al[q] = alpha;
         }
-    }
-    __syncthreads();
-    float mean = 0.0f;
-    for (int c = threadIdx.x; c < n; c += blockDim.x) mean += pr[c] * dp[c];
-    mean = pyr_block_reduce(mean, 0, tmp);
-    __syncthreads();
-    // dp <- ds = p (dp - mean); bias gradients.
-    float ga = 0.0f, gc = 0.0f;
-    for (int c = threadIdx.x; c < n; c += blockDim.x) {
-        const float ds = pr[c] * (dp[c] - mean);
-        dp[c] = ds;
-        ga += ds * lvl[c];
-        gc += lvl[c] > 0 ? ds : 0.0f;
-    }
-    ga = pyr_block_reduce(ga, 0, tmp);
-    gc = pyr_block_reduce(gc, 0, tmp);
-    if (threadIdx.x == 0) {
-        atomicAdd(grads + bias_off + h, ga);
-        atomicAdd(grads + bias_off + heads + h, gc);
-    }
-    __syncthreads();
-    for (i64 d = threadIdx.x; d < 2 * hd; d += blockDim.x) {
-        float acc = 0.0f;
-        for (int c = 0; c < n; c++) acc += dp[c] * ((lvl[c] == 0 ? kh : pk)[crow[c] * 2 * w + h * 2 * hd + d]);
-        d_qh[r * 2 * w + h * 2 * hd + d] = scale * acc;
-    }
-    for (int c = warp; c < n; c += PYR_THREADS / 32) {
-        const float ds = dp[c], p = pr[c];
-        for (i64 d = lane; d < 2 * hd; d += 32) {
-            const i64 x = h * 2 * hd + d;
-            if (lvl[c] == 0) {
-                atomicAdd(d_kh + crow[c] * 2 * w + x, scale * ds * q[d]);
-                atomicAdd(d_qkv + crow[c] * 6 * w + (d < hd ? 2 * w + h * hd + d : 5 * w + h * hd + d - hd), p * dout[d]);
-            } else {
-                atomicAdd(d_pk + crow[c] * 2 * w + x, scale * ds * q[d]);
-                atomicAdd(d_pv + crow[c] * 2 * w + x, p * dout[d]);
+        __syncthreads();
+        for (int i = 0; i < PT_PER_THREAD; i++) {
+            const int idx = tid + i * PT_THREADS;
+            if (idx < PT_Q * d2) {
+                const int qq = idx / d2, d = idx % d2;
+                float acc = o[i] * al[qq];
+                for (int cc = 0; cc < PT_C; cc++) acc += ps[qq][cc] * vs[cc][d];
+                o[i] = acc;
             }
         }
+        __syncthreads();
+    }
+    for (int i = 0; i < PT_PER_THREAD; i++) {
+        const int idx = tid + i * PT_THREADS;
+        if (idx < PT_Q * d2) {
+            const int qq = idx / d2, d = idx % d2;
+            if (t0 + qq < seq_len) att[(s * seq_len + t0 + qq) * 2 * w + (d < hd ? h * hd + d : w + h * hd + d - hd)] = o[i] / ls[qq];
+        }
+    }
+    if (tid < PT_Q && t0 + tid < seq_len) lse[(s * seq_len + t0 + tid) * heads + h] = ms[tid] + logf(ls[tid]);
+}
+
+// Tiled backward pass: p = exp(score - lse), ds = p (dp - d_att . att); dq = scale Σ ds k (registers), dk = scale
+// Σ_q ds q and dv = Σ_q p d_att over the tile's queries, added to global memory once per tile and candidate.
+extern "C" __global__ void __launch_bounds__(PT_THREADS) pyramid_tile_bwd(const float* qh, const float* kh, const float* qkv, const float* pk, const float* pv, const float* att, const float* lse, const float* d_att, i64 seq_len, i64 heads, i64 hd, i64 window, i64 blocks, const float* params, i64 bias_off, float scale, float* d_qh, float* d_kh, float* d_qkv, float* d_pk, float* d_pv, float* grads) {
+    __shared__ PyrTile tl;
+    __shared__ float qs[PT_Q][PT_DS];
+    __shared__ float dos[PT_Q][PT_DS];
+    __shared__ float ks[PT_C][PT_DS];
+    __shared__ float vs[PT_C][PT_DS];
+    __shared__ float ps[PT_Q][PT_C + 1];
+    __shared__ float dss[PT_Q][PT_C + 1];
+    __shared__ float dd[PT_Q], ll[PT_Q];
+    __shared__ float red[2][PT_THREADS / 32];
+    const i64 tiles = (seq_len + PT_Q - 1) / PT_Q, h = blockIdx.x % heads, st = blockIdx.x / heads;
+    const i64 s = st / tiles, t0 = (st % tiles) * PT_Q, w = heads * hd;
+    const int tid = threadIdx.x, d2 = (int)(2 * hd), q = tid / PT_C, c = tid % PT_C;
+    pyr_tile_setup(tl, seq_len, t0, window, blocks);
+    for (int i = tid; i < PT_Q * d2; i += PT_THREADS) {
+        const int qq = i / d2, d = i % d2;
+        const bool in = t0 + qq < seq_len;
+        const i64 row = s * seq_len + t0 + qq;
+        qs[qq][d] = in ? qh[row * 2 * w + h * d2 + d] : 0.0f;
+        dos[qq][d] = in ? d_att[row * 2 * w + (d < hd ? h * hd + d : w + h * hd + d - hd)] : 0.0f;
+    }
+    {
+        // d_att . att per query: lanes c of query q over the channels c, c + 16, ...
+        const i64 row = s * seq_len + t0 + q;
+        float x = 0.0f;
+        if (t0 + q < seq_len) {
+            for (int d = c; d < d2; d += PT_C) {
+                const i64 col = row * 2 * w + (d < hd ? h * hd + d : w + h * hd + d - hd);
+                x += d_att[col] * att[col];
+            }
+        }
+        x = pyr_half_reduce(x, 0);
+        if (c == 0) {
+            dd[q] = x;
+            ll[q] = t0 + q < seq_len ? lse[row * heads + h] : 0.0f;
+        }
+    }
+    const float a = params[bias_off + h], cbias = params[bias_off + heads + h];
+    float dq[PT_PER_THREAD];
+    for (int i = 0; i < PT_PER_THREAD; i++) dq[i] = 0.0f;
+    float ga = 0.0f, gc = 0.0f;
+    __syncthreads();
+    for (int c0 = 0; c0 < tl.total; c0 += PT_C) {
+        pyr_tile_chunk(tl, c0);
+        pyr_tile_load(tl, kh, qkv, pk, pv, s, seq_len, w, h, hd, ks, vs);
+        float p = 0.0f, ds = 0.0f;
+        if (pyr_tile_valid(tl, q, c)) {
+            float dot = 0.0f, dp = 0.0f;
+            for (int d = 0; d < d2; d++) {
+                dot += qs[q][d] * ks[c][d];
+                dp += dos[q][d] * vs[c][d];
+            }
+            const int l = tl.cl[c];
+            p = __expf(scale * dot + (0.69314718f + a) * l + (l > 0 ? cbias : 0.0f) - ll[q]);
+            ds = p * (dp - dd[q]);
+            ga += ds * l;
+            gc += l > 0 ? ds : 0.0f;
+        }
+        ps[q][c] = p;
+        dss[q][c] = ds;
+        __syncthreads();
+        for (int i = 0; i < PT_PER_THREAD; i++) {
+            const int idx = tid + i * PT_THREADS;
+            if (idx < PT_Q * d2) {
+                const int qq = idx / d2, d = idx % d2;
+                float acc = 0.0f;
+                for (int cc = 0; cc < PT_C; cc++) acc += dss[qq][cc] * ks[cc][d];
+                dq[i] += acc;
+            }
+        }
+        for (int idx = tid; idx < PT_C * d2; idx += PT_THREADS) {
+            const int cc = idx / d2, d = idx % d2, l = tl.cl[cc];
+            if (l < 0) continue;
+            float gk = 0.0f, gv = 0.0f;
+            for (int qq = 0; qq < PT_Q; qq++) {
+                gk += dss[qq][cc] * qs[qq][d];
+                gv += ps[qq][cc] * dos[qq][d];
+            }
+            const i64 row = pyr_tile_row(tl, s, seq_len, cc);
+            if (l == 0) {
+                if (gk != 0.0f) atomicAdd(d_kh + row * 2 * w + h * d2 + d, scale * gk);
+                if (gv != 0.0f) atomicAdd(d_qkv + row * 6 * w + (d < hd ? 2 * w + h * hd + d : 5 * w + h * hd + d - hd), gv);
+            } else {
+                if (gk != 0.0f) atomicAdd(d_pk + row * 2 * w + h * d2 + d, scale * gk);
+                if (gv != 0.0f) atomicAdd(d_pv + row * 2 * w + h * d2 + d, gv);
+            }
+        }
+        __syncthreads();
+    }
+    for (int i = 0; i < PT_PER_THREAD; i++) {
+        const int idx = tid + i * PT_THREADS;
+        if (idx < PT_Q * d2) {
+            const int qq = idx / d2, d = idx % d2;
+            if (t0 + qq < seq_len) d_qh[(s * seq_len + t0 + qq) * 2 * w + h * d2 + d] = scale * dq[i];
+        }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        ga += __shfl_xor_sync(0xffffffff, ga, o);
+        gc += __shfl_xor_sync(0xffffffff, gc, o);
+    }
+    if ((tid & 31) == 0) {
+        red[0][tid >> 5] = ga;
+        red[1][tid >> 5] = gc;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float sa = 0.0f, sc = 0.0f;
+        for (int i = 0; i < PT_THREADS / 32; i++) {
+            sa += red[0][i];
+            sc += red[1][i];
+        }
+        atomicAdd(grads + bias_off + h, sa);
+        atomicAdd(grads + bias_off + heads + h, sc);
     }
 }

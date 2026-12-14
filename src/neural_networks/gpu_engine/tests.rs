@@ -1284,6 +1284,11 @@ fn gpu_check_models_have_workspaces_of_the_gpu_size() {
         let mut m = Model::new(CpuBackend, c.clone(), 3);
         let ids: Vec<u32> = (0..3 * (c.seq_len + 1)).map(|i| (i * 7 % c.vocab_size) as u32).collect();
         assert!(m.forward_backward(&ids, true, 1.0).is_finite(), "{arch}");
+        if let Some(c) = super::check::pyramid_wide_config(&EngineConfig::preset(arch).unwrap()) {
+            let mut m = Model::new(CpuBackend, c.clone(), 3);
+            let ids: Vec<u32> = (0..3 * (c.seq_len + 1)).map(|i| (i * 7 % c.vocab_size) as u32).collect();
+            assert!(m.forward_backward(&ids, true, 1.0).is_finite(), "{arch} wide");
+        }
     }
 }
 

@@ -22,7 +22,7 @@ pub(crate) const KERNEL_NAMES: &[&str] = &[
     "layer_norm_backward", "rope_to_heads", "rope_from_heads", "softmax_window", "softmax_window_backward", "softmax_band", "normalize_window", "normalize_window_backward", "attention_distill", "hedgehog_features", "hedgehog_features_backward", "attention_residual", "real_part_scaled",
     "gated", "gated_backward", "leaky_residual", "leaky_residual_backward", "cross_entropy", "embed", "embed_backward", "adamw",
     "rms_norm", "rms_norm_backward", "swiglu", "swiglu_backward", "rope_rows", "wavelet_conv", "wavelet_conv_backward_input", "wavelet_conv_backward_taps",
-    "wavelet_conv_backward_gates", "head_norm", "head_norm_backward", "phase_rotate", "bayes_fwd_local", "bayes_fwd_carry", "bayes_fwd_start", "bayes_bwd_local", "bayes_bwd_carry", "bayes_bwd_chunks", "bayes_delta_fwd", "bayes_delta_bwd", "pyramid_build_level", "pyramid_build_level_backward", "pyramid_attn_fwd", "pyramid_attn_bwd",
+    "wavelet_conv_backward_gates", "head_norm", "head_norm_backward", "phase_rotate", "bayes_fwd_local", "bayes_fwd_carry", "bayes_fwd_start", "bayes_bwd_local", "bayes_bwd_carry", "bayes_bwd_chunks", "bayes_delta_fwd", "bayes_delta_bwd", "pyramid_build_level", "pyramid_build_level_backward", "pyramid_tile_fwd", "pyramid_tile_bwd",
     "group_member_logits", "group_member_dx", "group_member_grads",
 ];
 
@@ -62,10 +62,14 @@ fn grid(n: usize) -> LaunchConfig {
     LaunchConfig { grid_dim: (blocks, 1, 1), block_dim: (THREADS, 1, 1), shared_mem_bytes: 0 }
 }
 
-/// The pyramid kernels keep up to 1024 candidates and 128 query channels (2 head_dim) in shared memory.
-fn pyramid_check(seq_len: usize, hd: usize, window: usize, blocks: usize) {
+/// The tiled pyramid kernels (kernels.cu, PT_*): tiles of 16 queries, head_dim at most 64 (128 floats per row in
+/// shared memory), fewer than 24 pyramid levels.
+const PYRAMID_TILE: usize = 16;
+fn pyramid_launch(rows: usize, seq_len: usize, heads: usize, hd: usize) -> LaunchConfig {
     let levels = (usize::BITS - seq_len.leading_zeros()) as usize;
-    assert!(2 * hd <= 128 && window + 1 + (blocks + 1) * levels <= 1024, "pyramid attention: at most 1024 candidates and head_dim 64");
+    assert!(2 * hd <= 128 && levels < 24, "pyramid attention: head_dim at most 64 and fewer than 24 levels");
+    let tiles = (rows / seq_len) * seq_len.div_ceil(PYRAMID_TILE) * heads;
+    LaunchConfig { grid_dim: (tiles as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }
 }
 
 fn per_row(rows: usize) -> LaunchConfig {
@@ -483,17 +487,15 @@ impl Backend for CudaBackend {
     }
 
     fn pyramid_attention(&self, qh: &CudaSlice<f32>, kh: &CudaSlice<f32>, qkv: &CudaSlice<f32>, pk: &CudaSlice<f32>, pv: &CudaSlice<f32>, rows: usize, seq_len: usize, heads: usize, hd: usize, window: usize, blocks: usize, params: &CudaSlice<f32>, bias_off: usize, scale: f32, att: &mut CudaSlice<f32>, lse: &mut CudaSlice<f32>) {
-        pyramid_check(seq_len, hd, window, blocks);
-        let cfg = LaunchConfig { grid_dim: ((rows * heads) as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+        let cfg = pyramid_launch(rows, seq_len, heads, hd);
         let a = [seq_len, heads, hd, window, blocks, bias_off].map(|x| x as i64);
-        unsafe { self.stream.launch_builder(self.f("pyramid_attn_fwd")).arg(qh).arg(kh).arg(qkv).arg(pk).arg(pv).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(params).arg(&a[5]).arg(&scale).arg(att).arg(lse).launch(cfg) }.expect("pyramid_attn_fwd");
+        unsafe { self.stream.launch_builder(self.f("pyramid_tile_fwd")).arg(qh).arg(kh).arg(qkv).arg(pk).arg(pv).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(params).arg(&a[5]).arg(&scale).arg(att).arg(lse).launch(cfg) }.expect("pyramid_tile_fwd");
     }
 
-    fn pyramid_attention_backward(&self, qh: &CudaSlice<f32>, kh: &CudaSlice<f32>, qkv: &CudaSlice<f32>, pk: &CudaSlice<f32>, pv: &CudaSlice<f32>, lse: &CudaSlice<f32>, d_att: &CudaSlice<f32>, rows: usize, seq_len: usize, heads: usize, hd: usize, window: usize, blocks: usize, params: &CudaSlice<f32>, bias_off: usize, scale: f32, d_qh: &mut CudaSlice<f32>, d_kh: &mut CudaSlice<f32>, d_qkv: &mut CudaSlice<f32>, d_pk: &mut CudaSlice<f32>, d_pv: &mut CudaSlice<f32>, grads: &mut CudaSlice<f32>) {
-        pyramid_check(seq_len, hd, window, blocks);
-        let cfg = LaunchConfig { grid_dim: ((rows * heads) as u32, 1, 1), block_dim: (128, 1, 1), shared_mem_bytes: 0 };
+    fn pyramid_attention_backward(&self, qh: &CudaSlice<f32>, kh: &CudaSlice<f32>, qkv: &CudaSlice<f32>, pk: &CudaSlice<f32>, pv: &CudaSlice<f32>, lse: &CudaSlice<f32>, att: &CudaSlice<f32>, d_att: &CudaSlice<f32>, rows: usize, seq_len: usize, heads: usize, hd: usize, window: usize, blocks: usize, params: &CudaSlice<f32>, bias_off: usize, scale: f32, d_qh: &mut CudaSlice<f32>, d_kh: &mut CudaSlice<f32>, d_qkv: &mut CudaSlice<f32>, d_pk: &mut CudaSlice<f32>, d_pv: &mut CudaSlice<f32>, grads: &mut CudaSlice<f32>) {
+        let cfg = pyramid_launch(rows, seq_len, heads, hd);
         let a = [seq_len, heads, hd, window, blocks, bias_off].map(|x| x as i64);
-        unsafe { self.stream.launch_builder(self.f("pyramid_attn_bwd")).arg(qh).arg(kh).arg(qkv).arg(pk).arg(pv).arg(lse).arg(d_att).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(params).arg(&a[5]).arg(&scale).arg(d_qh).arg(d_kh).arg(d_qkv).arg(d_pk).arg(d_pv).arg(grads).launch(cfg) }.expect("pyramid_attn_bwd");
+        unsafe { self.stream.launch_builder(self.f("pyramid_tile_bwd")).arg(qh).arg(kh).arg(qkv).arg(pk).arg(pv).arg(att).arg(lse).arg(d_att).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(params).arg(&a[5]).arg(&scale).arg(d_qh).arg(d_kh).arg(d_qkv).arg(d_pk).arg(d_pv).arg(grads).launch(cfg) }.expect("pyramid_tile_bwd");
     }
 
     fn pyramid_build_backward(&self, d_pk: &mut CudaSlice<f32>, d_pv: &mut CudaSlice<f32>, rows: usize, seq_len: usize, heads: usize, hd: usize, d_kh: &mut CudaSlice<f32>, d_qkv: &mut CudaSlice<f32>) {
