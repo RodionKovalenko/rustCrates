@@ -1168,3 +1168,23 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
      Puffer und werden im Rückwärtsschritt neu berechnet (eine GEMM mehr pro Schicht). Automatisch ab 16384
      Token pro Micro-Batch, RECOMPUTE_FFN=0/1 überschreibt. Test: Loss und Gradienten bitgleich.
    Schätzung bayes-triple, 16384 Token: vorher ~16 GB Aktivierungen, jetzt ~8 GB.
+
+12i. MQAR-Abruftest, Runde 3 (14.12.2026, CPU, engine-recall)
+  Aufbau: Vokabular 96, 8 Schlüssel-Wert-Paare an zufälliger Stelle, am Ende wird die Hälfte der Schlüssel
+  abgefragt (Raten 6,25 %, Kopieren eines Werts ohne Schlüsselbindung etwa 15 %). Folge 128, Fenster 8,
+  Modell Breite 64, 6 Schichten, 4 Köpfe, 3000 Schritte, Batch 16, lr 1e-3. Auswertung: 32 Folgen, Genauigkeit
+  nach Abstand zwischen Paar und Abfrage.
+
+  Modell                              <= W     W..4W    > 4W     Loss Ende
+  bayes-triple, volle Attention (w0)  0,25 (alle Abfragen im Fenster)  1,81
+  bayes-triple, Fenster 8             (1)      0,22     0,30     1,89
+  bayes-triple-delta, Fenster 8       (1)      0,22     0,21     1,76
+  bayes-triple-pyramid-delta, Fenst. 8 (1)     1,00     0,95     0,20
+
+  Ergebnis: Nur die Pyramide (exaktes Fenster + Blockmittel-Schlüssel) mit Delta-Regel löst den Fernabruf
+  (95 % jenseits 4W). Bayes- und Wavelet-Schichten allein (auch mit Delta-Regel) bleiben nahe der
+  Kopier-Grenze. Volle Attention lernt die Aufgabe in diesem kleinen Modell in 3000 Schritten noch nicht
+  (nur 2 der 6 Schichten haben Attention, Induktionsköpfe brauchen länger); das ist kein Beleg gegen Attention,
+  zeigt aber, dass die Pyramide die Bindung deutlich schneller lernt. Nächster Schritt: Pyramide im Sprachmodell
+  schneller machen (bei T 2048 war pyramid-delta 3,185 gegen 3,000 und langsamer) und ein Modell testen, das
+  ganz ohne Softmax über alle Token auskommt.
