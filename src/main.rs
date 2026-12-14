@@ -47,6 +47,10 @@ Own GPU engine (hand-written backward pass; on a GPU build with --features gpu-e
                                                        (DISTILL_FROM=<teacher prefix> with new: distil Hedgehog
                                                        feature maps from a softmax model, then fine-tune with resume)
   engine-bench [micro_batch] [f16|f32] [steps]       training speed of the default model on random tokens
+  engine-recall <arch> [steps] [seq_len] [window] [pairs]
+                                                     MQAR recall test of a small model of the architecture: finds it
+                                                     values far outside its window? (default 2000 128 8 8; window 0 =
+                                                     full attention; GPU if built with gpu-engine)
   engine-gpu-check [arch]                            loss and gradients of a small model of the architecture
                                                      (default: ENGINE_ARCH, else new) on the GPU against the CPU
   engine-generate [--tokens N] [--temperature T] [--top-k K] [--penalty P] [--seed S] [--cpu] <text>
@@ -103,6 +107,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("pretrain") => pretrain_command(&args)?,
         Some("engine-pretrain") => engine_pretrain_command(&args)?,
         Some("engine-bench") => engine_bench_command(&args)?,
+        Some("engine-recall") => engine_recall_command(&args)?,
         Some("engine-gpu-check") => engine_gpu_check_command(&args)?,
         Some("engine-generate") => engine_generate_command(&args)?,
         Some("engine-finetune") => engine_finetune_command(&args)?,
@@ -386,6 +391,34 @@ fn engine_bench_command(args: &[String]) -> Result<(), Box<dyn std::error::Error
         println!("Built without the feature gpu-engine: CPU (f32).");
         run(neural_networks::neural_networks::gpu_engine::cpu::CpuBackend, micro, steps);
     }
+    Ok(())
+}
+
+/// engine-recall <arch> [steps] [seq_len] [window] [pairs]: MQAR recall of a small model of the architecture.
+fn engine_recall_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use neural_networks::neural_networks::gpu_engine::{backend::Backend, recall::{recall_config, train_recall, RecallSettings, BUCKETS, VALUES}};
+    let arch = args.get(2).ok_or("engine-recall <arch> [steps] [seq_len] [window] [pairs]")?.clone();
+    let num = |i: usize, default: usize| -> Result<usize, Box<dyn std::error::Error>> { Ok(args.get(i).map(|v| v.parse()).transpose()?.unwrap_or(default)) };
+    let (steps, seq_len, window, pairs) = (num(3, 2000)?, num(4, 128)?, num(5, 8)?, num(6, 8)?);
+    let config = recall_config(&arch, seq_len, window).ok_or_else(|| format!("unknown architecture {arch}"))?;
+    let settings = RecallSettings { pairs, steps, batch: 16, learning_rate: 1e-3, eval_sequences: 32, seed: 11 };
+    fn run<B: Backend>(backend: B, arch: &str, config: neural_networks::neural_networks::gpu_engine::model::EngineConfig, settings: &RecallSettings) {
+        let w = config.window;
+        println!("MQAR {arch}: seq {} window {w} pairs {} steps {}", config.seq_len, settings.pairs, settings.steps);
+        let started = std::time::Instant::now();
+        let result = train_recall(backend, config, settings, |line| println!("  {line}"));
+        println!("MQAR {arch} ({:.0} s; chance: accuracy {:.3}, loss {:.3}):", started.elapsed().as_secs_f64(), 1.0 / VALUES as f64, (VALUES as f64).ln());
+        for (name, (loss, accuracy, count)) in BUCKETS.iter().zip(result) {
+            println!("  distance {name:>6} (W = {w}): accuracy {accuracy:.3}, loss {loss:.3} ({count} queries)");
+        }
+    }
+    #[cfg(feature = "gpu-engine")]
+    {
+        use neural_networks::neural_networks::gpu_engine::cuda::{CudaBackend, Precision};
+        run(CudaBackend::new(0, Precision::F32)?, &arch, config, &settings);
+    }
+    #[cfg(not(feature = "gpu-engine"))]
+    run(neural_networks::neural_networks::gpu_engine::cpu::CpuBackend, &arch, config, &settings);
     Ok(())
 }
 
