@@ -407,7 +407,8 @@ fn engine_recall_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
         println!("MQAR {arch}: seq {} window {w} pairs {} steps {}", config.seq_len, settings.pairs, settings.steps);
         let started = std::time::Instant::now();
         let result = train_recall(backend, config, settings, |line| println!("  {line}"));
-        println!("MQAR {arch} ({:.0} s; chance: accuracy {:.3}, loss {:.3}):", started.elapsed().as_secs_f64(), 1.0 / VALUES as f64, (VALUES as f64).ln());
+        let copy = 1.0 / (settings.pairs as f64 - 0.5 * ((settings.pairs / 2).max(1) as f64 - 1.0)).max(1.0);
+        println!("MQAR {arch} ({:.0} s; guessing: accuracy {:.3}, loss {:.3}; copying a value of the sequence without the key: accuracy about {copy:.3}):", started.elapsed().as_secs_f64(), 1.0 / VALUES as f64, (VALUES as f64).ln());
         for (name, (loss, accuracy, count)) in BUCKETS.iter().zip(result) {
             println!("  distance {name:>6} (W = {w}): accuracy {accuracy:.3}, loss {loss:.3} ({count} queries)");
         }

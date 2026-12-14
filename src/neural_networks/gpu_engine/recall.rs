@@ -1,9 +1,10 @@
 //! MQAR (multi-query associative recall): can a model find a fact that lies far outside its attention window?
 //!
 //! Each sequence holds `pairs` key-value pairs (k1 v1 k2 v2 ...) at a random place, filler tokens around them and at
-//! the end the same keys again in random order, each followed by its value. Only the values after the queried keys
-//! count (all other targets are ignored). A model that cannot reach the pairs guesses: loss ln(values), accuracy
-//! 1 / values. The distance query - pair is reported in buckets relative to the attention window, so one sees
+//! the end half of the keys again in random order, each followed by its value. Only the values after the queried
+//! keys count (all other targets are ignored). Only half of the keys are queried: with all of them, a model that
+//! merely copies a value of the sequence not yet answered reaches about 50 % without any key-value binding. Now
+//! guessing gives 1 / VALUES, copying an unanswered value of the sequence about 1 / (pairs - 1.5). The distance query - pair is reported in buckets relative to the attention window, so one sees
 //! whether recall breaks down outside the window (only the mixers, Bayes or wavelet, or the pyramid reach there).
 
 use super::backend::{Backend, IGNORE_TARGET};
@@ -41,8 +42,9 @@ pub fn recall_sequence(t: usize, pairs: usize, rng: &mut u64) -> (Vec<u32>, Vec<
     let values: Vec<u32> = (0..pairs).map(|_| KEYS + next(VALUES)).collect();
     let filler = VOCAB as u32 - KEYS - VALUES;
     let mut seq: Vec<u32> = (0..t + 1).map(|_| KEYS + VALUES + next(filler)).collect();
-    // Pairs at a random start, queries (2 tokens each) at the end.
-    let queries = 2 * pairs;
+    // Pairs at a random start, queries (2 tokens each, half of the keys) at the end.
+    let asked = (pairs / 2).max(1);
+    let queries = 2 * asked;
     let start = next((t + 1 - queries - 2 * pairs) as u32) as usize;
     for (p, (&k, &v)) in keys.iter().zip(&values).enumerate() {
         seq[start + 2 * p] = k;
@@ -55,7 +57,7 @@ pub fn recall_sequence(t: usize, pairs: usize, rng: &mut u64) -> (Vec<u32>, Vec<
     let first = t + 1 - queries;
     let mut targets = vec![IGNORE_TARGET; t];
     let mut distance = vec![None; t];
-    for (q, &p) in order.iter().enumerate() {
+    for (q, &p) in order.iter().take(asked).enumerate() {
         let at = first + 2 * q;
         seq[at] = keys[p];
         seq[at + 1] = values[p];
