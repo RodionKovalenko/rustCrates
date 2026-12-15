@@ -1314,3 +1314,18 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
     der Vergleichs-Pyramide) und genauer (Mittel 0,96 gegen 0,85; Seed 13: 100 %).
   - CPU 26 % langsamer (Kinder werden pro Kandidat neu gelesen); auf der GPU ein Skalarprodukt mehr pro Kandidat.
   - Nächster Schritt: Korrektur in den gekachelten CUDA-Kernel, dann Kaggle-Lauf pyramid512 + Korrektur.
+  CUDA (Commit 4b7a4a1): Korrektur im gekachelten Kernel; D wird aus den beiden Kind-Blöcken gelesen (kein
+  zusätzlicher Shared Memory, Pyramide ohne Korrektur unverändert); engine-gpu-check setzt alpha != 0.
+  Kaggle (15.12.2026), bayes-triple-pyramid512-corr, gleiche Einstellungen wie pyramid512 (2048 Token, Batch 4,
+  LR 6e-4, 1,7 h):
+    GPU-Check: loss cpu = gpu 11.807865, Gradienten 1,3e-6; head_dim 64: 21.638088 = 21.638088, 2,3e-6.
+    Architektur                      Val 1500   3000   4000   Ende            Tokens/s
+    pyramid512 + Korrektur           3,910      3,422  3,209  3,184 (4136)    5.612
+    pyramid512, gekachelt            3,914      3,428  3,203  3,072 (4966)    6.735
+    bayes-triple-delta (Fenster 512)                          3,000           8.226
+    Loss nach Position (Schritt 4136): 0-256 3,256 | 256-512 3,250 | 512-1024 3,196 | 1024-2048 3,144.
+  - Pro Schritt gleich wie pyramid512 (+-0,006): im Sprachmodell bei Kontext 2048 kein messbarer Gewinn. Die
+    Blöcke jenseits von 512 Token tragen hier kaum bei (schon bei pyramid512 gesehen), also auch ihre Korrektur nicht.
+  - 17 % langsamer (Details werden pro Kandidat aus dem globalen Speicher gelesen), dadurch 830 Schritte weniger.
+  - Der MQAR-Vorteil (Fernabruf) zeigt sich im Validierungs-Loss bei 2048 nicht; prüfen ließe er sich nur bei
+    längeren Folgen oder mit einer Abruf-Auswertung. Vorerst bleibt bayes-triple-delta das beste Sprachmodell.
