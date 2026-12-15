@@ -74,12 +74,14 @@ pub fn bucket(distance: usize, window: usize) -> usize {
         0
     } else if distance <= 4 * window {
         1
-    } else {
+    } else if distance <= 16 * window {
         2
+    } else {
+        3
     }
 }
 
-pub const BUCKETS: [&str; 3] = ["<= W", "W..4W", "> 4W"];
+pub const BUCKETS: [&str; 4] = ["<= W", "W..4W", "4W..16W", "> 16W"];
 
 /// Trains `config` on MQAR and returns (loss, accuracy, count) per distance bucket on fresh sequences.
 pub fn train_recall<B: Backend>(backend: B, config: EngineConfig, s: &RecallSettings, mut log: impl FnMut(String)) -> Vec<(f64, f64, usize)> {
@@ -134,7 +136,8 @@ pub fn train_recall<B: Backend>(backend: B, config: EngineConfig, s: &RecallSett
 }
 
 /// The small MQAR model of an architecture: its layer pattern and parts, vocabulary VOCAB, width 64, 6 layers.
-pub fn recall_config(arch: &str, seq_len: usize, window: usize) -> Option<EngineConfig> {
+pub fn recall_config(arch: &str, seq_len: usize, window: usize, blocks: usize) -> Option<EngineConfig> {
     let base = EngineConfig::preset(arch)?;
-    Some(EngineConfig { vocab_size: VOCAB, width: 64, layers: 6, heads: 4, ffn_hidden: 128, seq_len, window: if window == 0 { seq_len } else { window }, torus_head: false, torus_frequent: 0, torus_first_scale: 0, factorized_head: false, tokenizer: String::new(), ..base })
+    let pyramid_blocks = if base.pyramid_blocks > 0 && blocks > 0 { blocks } else { base.pyramid_blocks };
+    Some(EngineConfig { vocab_size: VOCAB, width: 64, layers: 6, heads: 4, ffn_hidden: 128, seq_len, window: if window == 0 { seq_len } else { window }, pyramid_blocks, torus_head: false, torus_frequent: 0, torus_first_scale: 0, factorized_head: false, tokenizer: String::new(), ..base })
 }
