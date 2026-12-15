@@ -1213,3 +1213,15 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
   - Noch 8 % langsamer und 0,11 schlechter als bayes-triple-delta. Der Abstand liegt vor allem am kleinen exakten
     Fenster (64 statt 512): Nahbereich 0-512 ist bei der Pyramide schlechter. Nächster Versuch: Pyramide mit
     Fenster 512 (bayes-triple-pyramid512 mit Delta-Regel), jetzt mit dem schnellen Kernel.
+  Kaggle (15.12.2026), bayes-triple-pyramid512 (Fenster 512 + Blöcke) mit dem gekachelten Kernel, gleiche Einstellungen:
+    GPU-Check: loss cpu = gpu 11.837875, Gradienten 1,2e-6; head_dim 64: 21.649989 = 21.649989, 2,6e-6.
+    Architektur                      Val 1500   3000   4500   Ende            Tokens/s
+    pyramid512, alter Kernel         3,910      3,408  -      3,264 (3668)    4.988
+    pyramid512, gekachelt            3,914      3,428  3,118  3,072 (4966)    6.735  (+35 %)
+    bayes-triple (Fenster 512)       3,905      3,407  -      3,017 (5422)    7.354
+    pyramid-delta W 64, gekachelt    3,91       3,49   3,23   3,110 (5573)    7.570
+    Loss nach Position (Ende): 0-256 3,162 | 256-512 3,139 | 512-1024 3,094 | 1024-2048 3,022.
+  - Pro Schritt praktisch gleich bayes-triple (+0,01/+0,02), jetzt nur noch 8 % langsamer; am Ende 0,055
+    schlechter, weil 456 Schritte fehlen. Besser als die Pyramide mit Fenster 64 (Nahbereich exakt).
+  - Bei Kontext 2048 bringen die Blöcke jenseits von 512 im Validierungs-Loss weiterhin nichts Messbares; ihr
+    Nutzen (exakter Fernabruf, MQAR) zeigt sich erst bei längeren Folgen oder Abrufaufgaben.
