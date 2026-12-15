@@ -49,11 +49,14 @@ pub fn pyramid_levels(t: usize, window: usize, blocks: usize) -> Vec<(usize, usi
 /// Levels with their own learned content filter (`EngineConfig::pyramid_gate`); higher levels share the last one.
 pub const PYRAMID_GATE_LEVELS: usize = 16;
 
-/// Pyramid attention extensions (see `EngineConfig::pyramid_refine` and `pyramid_detail_heads`).
+/// Pyramid attention extensions (see `EngineConfig::pyramid_refine`, `pyramid_detail_heads` and
+/// `pyramid_detail_correction`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PyramidExt {
     pub refine: usize,
     pub detail_heads: usize,
+    /// Offset of the detail-correction strengths alpha (PYRAMID_GATE_LEVELS x heads) in the parameters.
+    pub correction: Option<usize>,
 }
 
 /// Rows before level `level` (>= 1) in the per-sequence pyramid buffer: Σ_{i=1}^{level-1} floor(seq_len / 2^i).

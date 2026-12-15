@@ -186,6 +186,12 @@ pub struct EngineConfig {
     /// (1 - g) right with g = sigmoid(u_{l,h} . (k_left - k_right)), u = 0 at the start (= Haar). CPU only for now.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pyramid_gate: bool,
+    /// Pyramid attention: every block-mean candidate of level >= 1 keeps its mean and adds its Haar detail as a
+    /// correction with a learned strength alpha per level and head (0 at the start = plain pyramid): score
+    /// + alpha ln cosh(u), value + alpha tanh(u) D_v, u = scale Re(q conj D_k); alpha = 1 on level 1 is exactly the
+    /// softmax over the two tokens. CPU only for now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pyramid_detail_correction: bool,
     #[serde(default)]
     pub real: bool,
     /// Tokenizer file the model was trained with (empty: the GPT-NeoX tokenizer of the project).
@@ -197,7 +203,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         // New models: full attention over the sequence, complex values, plain residuals (checkpoints without these
         // fields keep the RM behaviour, see the serde defaults).
-        Self { vocab_size: 50282, width: 256, layers: 12, heads: 4, ffn_hidden: 1024, window: 512, seq_len: 512, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: BayesLayers::None, bayes_delta: false, pyramid_blocks: 0, factorized_head: false, torus_head: false, torus_frequent: 0, torus_first_scale: 0, dense_attention: false, pyramid_refine: 0, pyramid_detail_heads: 0, pyramid_gate: false, real: false, tokenizer: String::new() }
+        Self { vocab_size: 50282, width: 256, layers: 12, heads: 4, ffn_hidden: 1024, window: 512, seq_len: 512, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: BayesLayers::None, bayes_delta: false, pyramid_blocks: 0, factorized_head: false, torus_head: false, torus_frequent: 0, torus_first_scale: 0, dense_attention: false, pyramid_refine: 0, pyramid_detail_heads: 0, pyramid_gate: false, pyramid_detail_correction: false, real: false, tokenizer: String::new() }
     }
 }
 
@@ -222,9 +228,9 @@ impl EngineConfig {
         crate::neural_networks::utils::tokenizer::use_tokenizer(&self.tokenizer)
     }
 
-    /// The pyramid extensions of this configuration (refinement, detail heads).
+    /// The pyramid extensions of this configuration (refinement, detail heads; the correction offset is per layer).
     pub fn pyramid_ext(&self) -> super::backend::PyramidExt {
-        super::backend::PyramidExt { refine: self.pyramid_refine, detail_heads: self.pyramid_detail_heads }
+        super::backend::PyramidExt { refine: self.pyramid_refine, detail_heads: self.pyramid_detail_heads, correction: None }
     }
 
     /// Features per position of the final hidden states (2w planar complex, w real).
@@ -395,6 +401,7 @@ impl EngineConfig {
             "bayes-triple-pyramid-refine" => Some(Self { pyramid_refine: 16, ..Self::preset("bayes-triple-pyramid-delta").unwrap() }),
             "bayes-triple-pyramid-detail" => Some(Self { pyramid_detail_heads: 2, ..Self::preset("bayes-triple-pyramid-delta").unwrap() }),
             "bayes-triple-pyramid-gate" => Some(Self { pyramid_gate: true, ..Self::preset("bayes-triple-pyramid-delta").unwrap() }),
+            "bayes-triple-pyramid-corr" => Some(Self { pyramid_detail_correction: true, ..Self::preset("bayes-triple-pyramid-delta").unwrap() }),
             "bayes-triple-local" => Some(Self { window: 64, ..Self::preset("bayes-triple").unwrap() }),
             "bayes-noattn" => Some(Self { bayes_layers: BayesLayers::NoAttention, factorized_head: true, ..Self::preset("herm-wo-all").unwrap() }),
             // Real transformer with about the parameters of the complex model (21 M in the layers, 63 M in total).
@@ -471,6 +478,8 @@ pub struct LayerOffsets {
     pub pyramid_bias: Option<usize>,
     /// Pyramid content filter u (PYRAMID_GATE_LEVELS x heads x 2 head_dim), see `EngineConfig::pyramid_gate`.
     pub pyramid_gate: Option<usize>,
+    /// Pyramid detail-correction strengths alpha (PYRAMID_GATE_LEVELS x heads), `EngineConfig::pyramid_detail_correction`.
+    pub pyramid_corr: Option<usize>,
     pub ffn_norm: NormOffsets,
     pub w1: ComplexWeight,
     /// Planar bias (re then im).
@@ -623,9 +632,10 @@ impl Layout {
             let qk_scale = (c.qk_norm && attention).then(|| add(format!("layer{l}.attention.qk_scale"), vec![2, c.heads]));
             assert!(c.pyramid_blocks == 0 || (c.hermitian_scores && c.complex_values && !c.hedgehog && !c.value_phase), "pyramid attention needs hermitian_scores and complex_values, no hedgehog or value_phase");
             let pyramid_bias = (c.pyramid_blocks > 0 && attention).then(|| add(format!("layer{l}.attention.pyramid_bias"), vec![2, c.heads]));
-            assert!(c.pyramid_blocks > 0 || (c.pyramid_refine == 0 && c.pyramid_detail_heads == 0 && !c.pyramid_gate), "pyramid_refine / pyramid_detail_heads / pyramid_gate need pyramid attention");
+            assert!(c.pyramid_blocks > 0 || (c.pyramid_refine == 0 && c.pyramid_detail_heads == 0 && !c.pyramid_gate && !c.pyramid_detail_correction), "pyramid_refine / pyramid_detail_heads / pyramid_gate need pyramid attention");
             assert!(c.pyramid_detail_heads < c.heads, "pyramid_detail_heads must leave at least one head with block means");
             let pyramid_gate = (c.pyramid_gate && pyramid_bias.is_some()).then(|| add(format!("layer{l}.attention.pyramid_gate"), vec![super::backend::PYRAMID_GATE_LEVELS, c.heads, 2 * hd]));
+            let pyramid_corr = (c.pyramid_detail_correction && pyramid_bias.is_some()).then(|| add(format!("layer{l}.attention.pyramid_corr"), vec![super::backend::PYRAMID_GATE_LEVELS, c.heads]));
             assert!(!c.hedgehog || c.hermitian_scores, "hedgehog needs hermitian_scores");
             let hedgehog: Vec<ComplexWeight> = if c.hedgehog && attention {
                 ["q", "k"].iter().flat_map(|part| (0..c.heads).map(move |h| (part, h))).map(|(part, h)| complex(&mut add, &format!("layer{l}.attention.phi_{part}{h}"), hd, hd)).collect()
@@ -657,7 +667,7 @@ impl Layout {
             let w2 = complex(&mut add, &format!("layer{l}.ffn.w_2"), hf, w);
             let b2 = add(format!("layer{l}.ffn.b_2.re"), vec![w]);
             add(format!("layer{l}.ffn.b_2.im"), vec![w]);
-            layers.push(LayerOffsets { attention_norm, wqkv, ctl_q, ctl_k, wo, qk_scale, hedgehog, mixer, bayes, pyramid_bias, pyramid_gate, ffn_norm, w1, b1, w2, b2 });
+            layers.push(LayerOffsets { attention_norm, wqkv, ctl_q, ctl_k, wo, qk_scale, hedgehog, mixer, bayes, pyramid_bias, pyramid_gate, pyramid_corr, ffn_norm, w1, b1, w2, b2 });
         }
         let final_norm = c.standard_residual.then(|| norm(&mut add, "final_norm"));
         let (ctl, head) = if c.tied_head || c.torus_head { (0, 0) } else { (add("ctl".into(), vec![2 * w, w]), add("head".into(), vec![w, c.vocab_size])) };
@@ -1667,7 +1677,7 @@ impl<B: Backend> Model<B> {
                 // Pyramid attention: Haar pyramid of keys and values, one softmax over the candidates of every row.
                 let scale = 1.0 / ((2.0 * hd as f64).sqrt() + 1e-12) as f32;
                 b.pyramid_build(&a.kh, &a.qkv, rows, t, heads, hd, &self.params, lo.pyramid_gate, &mut a.pk, &mut a.pv);
-                b.pyramid_attention(&a.qh, &a.kh, &a.qkv, &a.pk, &a.pv, rows, t, heads, hd, c.window, c.pyramid_blocks, &self.params, bias, scale, c.pyramid_ext(), &mut a.att, &mut a.lse);
+                b.pyramid_attention(&a.qh, &a.kh, &a.qkv, &a.pk, &a.pv, rows, t, heads, hd, c.window, c.pyramid_blocks, &self.params, bias, scale, super::backend::PyramidExt { correction: lo.pyramid_corr, ..c.pyramid_ext() }, &mut a.att, &mut a.lse);
             } else if hedgehog {
                 Self::hedgehog_scores(b, c, blk, rows, batch, &a.qh, &a.kh, &mut ws.hu, &mut a.phq, &mut a.phk, &mut a.probs);
             } else if c.hermitian_scores {
@@ -2042,7 +2052,7 @@ impl<B: Backend> Model<B> {
                     for buf in [&mut ws.d_kh, &mut ws.d_pk, &mut ws.d_pv] {
                         b.fill(buf, 0, rows * 2 * w, 0.0);
                     }
-                    b.pyramid_attention_backward(&a.qh, &a.kh, &a.qkv, &a.pk, &a.pv, &a.lse, &a.att, &ws.d_att, rows, t, heads, hd, c.window, c.pyramid_blocks, &self.params, bias, scale, c.pyramid_ext(), &mut ws.d_qh, &mut ws.d_kh, &mut ws.d_qkv, &mut ws.d_pk, &mut ws.d_pv, &mut self.grads);
+                    b.pyramid_attention_backward(&a.qh, &a.kh, &a.qkv, &a.pk, &a.pv, &a.lse, &a.att, &ws.d_att, rows, t, heads, hd, c.window, c.pyramid_blocks, &self.params, bias, scale, super::backend::PyramidExt { correction: lo.pyramid_corr, ..c.pyramid_ext() }, &mut ws.d_qh, &mut ws.d_kh, &mut ws.d_qkv, &mut ws.d_pk, &mut ws.d_pv, &mut self.grads);
                     b.pyramid_build_backward(&a.kh, &a.qkv, &a.pk, &a.pv, &self.params, lo.pyramid_gate, rows, t, heads, hd, &mut ws.d_pk, &mut ws.d_pv, &mut ws.d_kh, &mut ws.d_qkv, &mut self.grads);
                 }
                 if let (Some(cs), None) = (c.band_chunk(), pyramid) {

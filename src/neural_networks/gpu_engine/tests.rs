@@ -7,7 +7,7 @@ use super::{
 };
 
 fn tiny() -> EngineConfig {
-    EngineConfig { vocab_size: 40, width: 32, layers: 2, heads: 2, ffn_hidden: 24, window: 3, seq_len: 8, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: crate::neural_networks::gpu_engine::model::BayesLayers::None, bayes_delta: false, pyramid_blocks: 0, factorized_head: false, torus_head: false, torus_frequent: 0, torus_first_scale: 0, dense_attention: false, pyramid_refine: 0, pyramid_detail_heads: 0, pyramid_gate: false, real: false, tokenizer: String::new() }
+    EngineConfig { vocab_size: 40, width: 32, layers: 2, heads: 2, ffn_hidden: 24, window: 3, seq_len: 8, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: crate::neural_networks::gpu_engine::model::BayesLayers::None, bayes_delta: false, pyramid_blocks: 0, factorized_head: false, torus_head: false, torus_frequent: 0, torus_first_scale: 0, dense_attention: false, pyramid_refine: 0, pyramid_detail_heads: 0, pyramid_gate: false, pyramid_detail_correction: false, real: false, tokenizer: String::new() }
 }
 
 fn real_tiny(window: usize) -> EngineConfig {
@@ -254,7 +254,7 @@ fn check_architecture(config: EngineConfig) {
     let mut model = Model::new(CpuBackend, config.clone(), 21);
     // The selective gates (Wsel = 0) and QK scales (c = 1) start at special values: move them away from those.
     let mut start = CpuBackend.download(&model.params);
-    for segment in model.layout.segments.iter().filter(|s| s.name.contains("wsel") || s.name.contains("qk_scale") || s.name.contains("phi_")) {
+    for segment in model.layout.segments.iter().filter(|s| s.name.contains("wsel") || s.name.contains("qk_scale") || s.name.contains("phi_") || s.name.contains("pyramid_corr")) {
         for (k, p) in start[segment.offset..segment.offset + segment.len()].iter_mut().enumerate() {
             *p += ((k * 7 + 3) % 13) as f32 / 13.0 - 0.5;
         }
@@ -617,7 +617,7 @@ fn check_entries_of(config: &EngineConfig, entries: &[(String, usize)], h: f32, 
     use super::backend::Backend;
     let model = Model::new(CpuBackend, config.clone(), 5);
     let mut params = CpuBackend.download(&model.params);
-    for segment in model.layout.segments.iter().filter(|s| s.name.contains("wsel") || s.name.contains("qk_scale") || s.name.contains("phi_")) {
+    for segment in model.layout.segments.iter().filter(|s| s.name.contains("wsel") || s.name.contains("qk_scale") || s.name.contains("phi_") || s.name.contains("pyramid_corr")) {
         for (k, p) in params[segment.offset..segment.offset + segment.len()].iter_mut().enumerate() {
             *p += ((k * 7 + 3) % 13) as f32 / 13.0 - 0.5;
         }
@@ -1167,7 +1167,7 @@ mod cuda_backend {
     /// Loss and every gradient of the CUDA backend against the CPU backend (same parameters, same batch).
     /// `grad_scale` is the loss scale of the GPU pass (as in training with f16 GEMMs); its gradients are divided by it.
     fn compare(precision: Precision, tolerance: f64, grad_scale: f32) {
-        let rm = EngineConfig { vocab_size: 300, width: 64, layers: 2, heads: 4, ffn_hidden: 96, window: 5, seq_len: 32, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: crate::neural_networks::gpu_engine::model::BayesLayers::None, bayes_delta: false, pyramid_blocks: 0, factorized_head: false, torus_head: false, torus_frequent: 0, torus_first_scale: 0, dense_attention: false, pyramid_refine: 0, pyramid_detail_heads: 0, pyramid_gate: false, real: false, tokenizer: String::new() };
+        let rm = EngineConfig { vocab_size: 300, width: 64, layers: 2, heads: 4, ffn_hidden: 96, window: 5, seq_len: 32, complex_values: false, standard_residual: false, standard_rope: false, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: crate::neural_networks::gpu_engine::model::WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: crate::neural_networks::gpu_engine::model::BayesLayers::None, bayes_delta: false, pyramid_blocks: 0, factorized_head: false, torus_head: false, torus_frequent: 0, torus_first_scale: 0, dense_attention: false, pyramid_refine: 0, pyramid_detail_heads: 0, pyramid_gate: false, pyramid_detail_correction: false, real: false, tokenizer: String::new() };
         let new = EngineConfig { window: 32, complex_values: true, standard_residual: true, standard_rope: true, ..rm.clone() };
         let real = EngineConfig { width: 48, heads: 4, ffn_hidden: 80, real: true, ..new.clone() };
         let herm_wo = EngineConfig { hermitian_scores: true, attention_output: true, ..new.clone() };
@@ -1438,4 +1438,47 @@ fn pyramid_refinement_detail_heads_and_gate_have_exact_gradients() {
     gate.extend([(0, 0, 1), (0, 1, 5), (1, 0, 3), (1, 1, 12), (2, 0, 7), (2, 1, 15)].map(|(l, h, d): (usize, usize, usize)| ("layer0.attention.pyramid_gate".to_string(), (l * base.heads + h) * hd2 + d)));
     assert!(check_entries(&EngineConfig { pyramid_gate: true, ..base.clone() }, &gate, 1e-2) >= 14);
     check_architecture(EngineConfig { pyramid_refine: 4, pyramid_detail_heads: 1, pyramid_gate: true, ..base });
+}
+
+#[test]
+fn pyramid_detail_correction_is_exact_on_pairs_and_has_exact_gradients() {
+    use super::backend::Backend;
+    use super::model::BayesLayers;
+    let base = EngineConfig { vocab_size: 40, width: 16, layers: 3, heads: 2, ffn_hidden: 12, window: 2, seq_len: 16, pyramid_blocks: 1, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: true, attention_output: true, rms_norm: true, scaled_init: true, tied_head: true, bayes_layers: BayesLayers::Triple, ..tiny() };
+    // Sequence 4, window 2: beyond the window only the level-1 block (0, 1). With alpha = 1 the block plus its
+    // correction is the softmax over its two tokens: the pyramid equals the full attention.
+    let pair = EngineConfig { seq_len: 4, ..base.clone() };
+    let corr_config = EngineConfig { pyramid_detail_correction: true, ..pair.clone() };
+    let zero = Model::new(CpuBackend, corr_config.clone(), 3);
+    let params = CpuBackend.download(&zero.params);
+    let batch = windows(&pair, 2, 9);
+    let mut full = Model::from_parameters(CpuBackend, EngineConfig { window: 4, ..corr_config.clone() }, &params);
+    let a = full.forward_backward(&batch, false, 1.0);
+    let segment = zero.layout.segments.iter().filter(|s| s.name.contains("pyramid_corr")).map(|s| (s.offset, s.len())).collect::<Vec<_>>();
+    let mut without = params.clone();
+    for &(offset, len) in segment.iter().rev() {
+        without.drain(offset..offset + len);
+    }
+    let mut plain = Model::from_parameters(CpuBackend, pair.clone(), &without);
+    let mut zero = zero;
+    let (p0, z0) = (plain.forward_backward(&batch, false, 1.0), zero.forward_backward(&batch, false, 1.0));
+    assert!((p0 - z0).abs() < 1e-6, "alpha = 0 must be the plain pyramid: {p0} vs {z0}");
+    assert!((p0 - a).abs() > 1e-4, "the plain pyramid should differ from the full attention");
+    let mut ones = params.clone();
+    for &(offset, len) in &segment {
+        ones[offset..offset + len].iter_mut().for_each(|x| *x = 1.0);
+    }
+    let mut exact = Model::from_parameters(CpuBackend, corr_config, &ones);
+    let b = exact.forward_backward(&batch, false, 1.0);
+    assert!((a - b).abs() < 1e-5, "full {a} vs corrected pyramid {b}");
+    // Gradients of Q, K, V, bias and alpha (moved away from 0), alone and with detail heads, refinement and gate.
+    let w = base.width;
+    let mut entries: Vec<(String, usize)> = (0..4).map(|k| ("layer0.attention.pyramid_bias".to_string(), k)).collect();
+    for part in ["re", "im"] {
+        entries.extend([(1, 2), (5, 9), (9, w + 3), (13, w + 12), (3, 2 * w + 1), (11, 2 * w + 10)].map(|(r, c)| (format!("layer0.attention.wqkv.{part}"), r * 3 * w + c)));
+    }
+    entries.extend([(0, 0), (0, 1), (1, 0), (1, 1), (2, 1)].map(|(l, h): (usize, usize)| ("layer0.attention.pyramid_corr".to_string(), l * base.heads + h)));
+    let corr = EngineConfig { pyramid_detail_correction: true, ..base.clone() };
+    assert!(check_entries(&corr, &entries, 1e-2) >= 16);
+    check_architecture(EngineConfig { pyramid_refine: 3, pyramid_detail_heads: 1, pyramid_gate: true, ..corr });
 }
