@@ -1305,3 +1305,12 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
   Stärke alpha pro Ebene und Kopf: Score + alpha ln cosh(u), Wert + alpha tanh(u) D_v, u = scale q . D_k.
   alpha = 0 am Start (= Vergleichs-Pyramide, getestet); alpha = 1 auf Ebene 1 = exakt die Softmax über die zwei
   Token (getestet: Folge 4, Fenster 2 gleich voller Attention). Gradienten geprüft. Nur CPU.
+  MQAR Runde 9 (wie Runde 8: Folge 128, Fenster 8, B 8, 3000 Schritte, Seeds 11/12/13):
+    Modell                        Genauigkeit Seed 11 / 12 / 13   Mittel  Loss 1500/2000/2500/3000 (Mittel)   Zeit
+    pyramid-delta (Vergleich)     0,82 / 0,75 / 0,98              0,85    1,81 / 1,46 / 0,75 / 0,47           ~1150 s
+    + detail correction           0,91 / 0,98 / 1,00              0,96    1,41 / 0,61 / 0,22 / 0,12           ~1447 s
+    Loss je Seed (corr): s11 1,81/1,15/0,42/0,25; s12 1,40/0,48/0,20/0,11; s13 1,02/0,21/0,05/0,02.
+  - Erste Erweiterung mit klarem Vorteil: 3 von 3 Seeds lernen, alle früher (Loss < 1 etwa 300-900 Schritte vor
+    der Vergleichs-Pyramide) und genauer (Mittel 0,96 gegen 0,85; Seed 13: 100 %).
+  - CPU 26 % langsamer (Kinder werden pro Kandidat neu gelesen); auf der GPU ein Skalarprodukt mehr pro Kandidat.
+  - Nächster Schritt: Korrektur in den gekachelten CUDA-Kernel, dann Kaggle-Lauf pyramid512 + Korrektur.
