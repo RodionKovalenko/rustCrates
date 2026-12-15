@@ -1,6 +1,8 @@
 //! Reference implementation of the engine operations on the CPU (`f32`, rayon over rows). It defines what every
 //! CUDA kernel has to compute and makes the whole model testable without a GPU.
 
+use std::borrow::Cow;
+
 use rayon::prelude::*;
 
 use super::backend::{pyramid_levels, pyramid_offset, Backend, Gemm, PyramidExt, Rope, DISTILL_FLOOR, IGNORE_TARGET, PYRAMID_GATE_LEVELS};
@@ -105,7 +107,8 @@ fn pyramid_value(qkv: &[f32], pv: &[f32], level: usize, row: usize, w: usize, h:
 /// Pyramid attention of one (sequence, head): the inputs, sizes and the level bias of the head.
 struct Pyr<'a> {
     kh: &'a [f32],
-    qkv: &'a [f32],
+    /// Level-0 values, head-planar like `kh` (see `pyramid_vh`).
+    vh: &'a [f32],
     pk: &'a [f32],
     pv: &'a [f32],
     seq_len: usize,
@@ -122,21 +125,22 @@ struct Pyr<'a> {
     corr: Option<usize>,
 }
 
-impl Pyr<'_> {
+impl<'a> Pyr<'a> {
     /// Buffer row of entry `idx` of `level` (level 0: the token row of kh / qkv; else the row of pk / pv).
     fn row(&self, level: usize, idx: usize) -> usize {
         pyramid_row(self.seq_len, self.s, level, idx)
     }
 
-    fn key(&self, level: usize, idx: usize) -> Vec<f32> {
+    fn key(&self, level: usize, idx: usize) -> &'a [f32] {
         let src = if level == 0 { self.kh } else { self.pk };
         let start = self.row(level, idx) * 2 * self.w + self.h * 2 * self.hd;
-        src[start..start + 2 * self.hd].to_vec()
+        &src[start..start + 2 * self.hd]
     }
 
-    fn value(&self, level: usize, idx: usize) -> Vec<f32> {
-        let row = self.row(level, idx);
-        (0..2 * self.hd).map(|d| pyramid_value(self.qkv, self.pv, level, row, self.w, self.h, self.hd, d)).collect()
+    fn value(&self, level: usize, idx: usize) -> &'a [f32] {
+        let src = if level == 0 { self.vh } else { self.pv };
+        let start = self.row(level, idx) * 2 * self.w + self.h * 2 * self.hd;
+        &src[start..start + 2 * self.hd]
     }
 
     /// Level bias (ln 2 + a_h) l + c_h [l > 0]: a block of 2^l tokens counts like its tokens.
@@ -153,7 +157,7 @@ impl Pyr<'_> {
     }
 
     fn logit(&self, q: &[f32], level: usize, idx: usize) -> f32 {
-        self.scale * dot(q, &self.key(level, idx)) + self.bias(level)
+        self.scale * dot(q, self.key(level, idx)) + self.bias(level)
     }
 }
 
@@ -208,10 +212,10 @@ fn pyramid_select(p: &Pyr, q: &[f32], t: usize, window: usize, blocks: usize, ex
 /// u = scale q . D_k, D = (first half - second half) / 2 (key D_k in `key`, D_v in `dv`). Block means with the
 /// detail correction (`alpha`): score scale q . A_k + bias(l) + alpha ln cosh(u), value A_v + alpha tanh(u) D_v
 /// (A_k in `key`, D_k in `dk`).
-struct PyrEval {
+struct PyrEval<'a> {
     logit: f32,
-    value: Vec<f32>,
-    key: Vec<f32>,
+    value: Cow<'a, [f32]>,
+    key: Cow<'a, [f32]>,
     dk: Vec<f32>,
     dv: Vec<f32>,
     u: f32,
@@ -221,20 +225,20 @@ struct PyrEval {
 /// Haar detail (first half - second half) / 2 of block `idx` of `level` (>= 1): key and value.
 fn pyramid_detail(p: &Pyr, level: usize, idx: usize) -> (Vec<f32>, Vec<f32>) {
     let (l, i) = (level - 1, 2 * idx);
-    let half = |a: Vec<f32>, b: Vec<f32>| a.iter().zip(&b).map(|(x, y)| 0.5 * (x - y)).collect::<Vec<f32>>();
+    let half = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| 0.5 * (x - y)).collect::<Vec<f32>>();
     (half(p.key(l, i), p.key(l, i + 1)), half(p.value(l, i), p.value(l, i + 1)))
 }
 
-fn pyramid_eval(p: &Pyr, q: &[f32], c: PyrCand) -> PyrEval {
+fn pyramid_eval<'a>(p: &Pyr<'a>, q: &[f32], c: PyrCand) -> PyrEval<'a> {
     if !c.detail {
         let key = p.key(c.level, c.idx);
-        let mut e = PyrEval { logit: p.scale * dot(q, &key) + p.bias(c.level), value: p.value(c.level, c.idx), key, dk: Vec::new(), dv: Vec::new(), u: 0.0, alpha: None };
+        let mut e = PyrEval { logit: p.scale * dot(q, key) + p.bias(c.level), value: Cow::Borrowed(p.value(c.level, c.idx)), key: Cow::Borrowed(key), dk: Vec::new(), dv: Vec::new(), u: 0.0, alpha: None };
         if let (true, Some((alpha, i))) = (c.level > 0, p.alpha(c.level.max(1))) {
             let (dk, dv) = pyramid_detail(p, c.level, c.idx);
             let u = p.scale * dot(q, &dk);
             let th = u.tanh();
             e.logit += alpha * ln_cosh(u);
-            e.value.iter_mut().zip(&dv).for_each(|(v, d)| *v += alpha * th * d);
+            e.value.to_mut().iter_mut().zip(&dv).for_each(|(v, d)| *v += alpha * th * d);
             (e.dk, e.dv, e.u, e.alpha) = (dk, dv, u, Some((alpha, i)));
         }
         return e;
@@ -242,21 +246,62 @@ fn pyramid_eval(p: &Pyr, q: &[f32], c: PyrCand) -> PyrEval {
     let (key, dv) = pyramid_detail(p, c.level, c.idx);
     let u = p.scale * dot(q, &key);
     let th = u.tanh();
-    PyrEval { logit: p.bias(c.level) + ln_cosh(u), value: dv.iter().map(|v| th * v).collect(), key, dk: Vec::new(), dv, u, alpha: None }
+    PyrEval { logit: p.bias(c.level) + ln_cosh(u), value: Cow::Owned(dv.iter().map(|v| th * v).collect()), key: Cow::Owned(key), dk: Vec::new(), dv, u, alpha: None }
+}
+
+/// Level-0 values head-planar like the keys: row r, head h, channel d at r 2w + h 2hd + d.
+fn pyramid_vh(qkv: &[f32], rows: usize, heads: usize, hd: usize) -> Vec<f32> {
+    let w = heads * hd;
+    let mut vh = vec![0.0f32; rows * 2 * w];
+    vh.par_chunks_mut(2 * w).enumerate().for_each(|(r, row)| {
+        for h in 0..heads {
+            for d in 0..2 * hd {
+                row[h * 2 * hd + d] = pyramid_value0(qkv, r, w, h, hd, d);
+            }
+        }
+    });
+    vh
+}
+
+/// Gradient buffers of the pyramid for writes from several threads: the backward pass runs one task per (sequence,
+/// head), and the entries a task touches (rows of its sequence, columns of its head) belong to no other task.
+#[derive(Clone, Copy)]
+struct PyrGrads {
+    d_kh: *mut f32,
+    d_qkv: *mut f32,
+    d_pk: *mut f32,
+    d_pv: *mut f32,
+}
+
+unsafe impl Send for PyrGrads {}
+unsafe impl Sync for PyrGrads {}
+
+impl PyrGrads {
+    fn new(d_kh: &mut [f32], d_qkv: &mut [f32], d_pk: &mut [f32], d_pv: &mut [f32]) -> Self {
+        Self { d_kh: d_kh.as_mut_ptr(), d_qkv: d_qkv.as_mut_ptr(), d_pk: d_pk.as_mut_ptr(), d_pv: d_pv.as_mut_ptr() }
+    }
+
+    /// The first pointer (method, so that closures capture the whole Sync struct, not the raw field).
+    fn first(self) -> *mut f32 {
+        self.d_kh
+    }
 }
 
 /// Adds `g` to the key (`value`: false) or value gradient of entry `idx` of `level` of head h (level 0: d_kh /
 /// the V columns of d_qkv; else d_pk / d_pv).
 #[allow(clippy::too_many_arguments)]
-fn pyramid_add_grad(seq_len: usize, s: usize, w: usize, h: usize, hd: usize, level: usize, idx: usize, value: bool, g: &[f32], factor: f32, d_kh: &mut [f32], d_qkv: &mut [f32], d_pk: &mut [f32], d_pv: &mut [f32]) {
+fn pyramid_add_grad(seq_len: usize, s: usize, w: usize, h: usize, hd: usize, level: usize, idx: usize, value: bool, g: &[f32], factor: f32, grads: PyrGrads) {
     let row = pyramid_row(seq_len, s, level, idx);
     for (d, gd) in g.iter().enumerate() {
         let x = factor * gd;
-        match (level, value) {
-            (0, false) => d_kh[row * 2 * w + h * 2 * hd + d] += x,
-            (0, true) => d_qkv[row * 6 * w + if d < hd { 2 * w + h * hd + d } else { 5 * w + h * hd + d - hd }] += x,
-            (_, false) => d_pk[row * 2 * w + h * 2 * hd + d] += x,
-            (_, true) => d_pv[row * 2 * w + h * 2 * hd + d] += x,
+        // Safety: in bounds of the buffers (row of sequence s, head h), and only the task of (s, h) writes there.
+        unsafe {
+            match (level, value) {
+                (0, false) => *grads.d_kh.add(row * 2 * w + h * 2 * hd + d) += x,
+                (0, true) => *grads.d_qkv.add(row * 6 * w + if d < hd { 2 * w + h * hd + d } else { 5 * w + h * hd + d - hd }) += x,
+                (_, false) => *grads.d_pk.add(row * 2 * w + h * 2 * hd + d) += x,
+                (_, true) => *grads.d_pv.add(row * 2 * w + h * 2 * hd + d) += x,
+            }
         }
     }
 }
@@ -1214,18 +1259,24 @@ impl Backend for CpuBackend {
 
     fn pyramid_attention(&self, qh: &Vec<f32>, kh: &Vec<f32>, qkv: &Vec<f32>, pk: &Vec<f32>, pv: &Vec<f32>, rows: usize, seq_len: usize, heads: usize, hd: usize, window: usize, blocks: usize, params: &Vec<f32>, bias_off: usize, scale: f32, ext: PyramidExt, att: &mut Vec<f32>, lse: &mut Vec<f32>) {
         let w = heads * hd;
+        let vh = &pyramid_vh(qkv, rows, heads, hd);
         att[..rows * 2 * w].par_chunks_mut(2 * w).zip(lse[..rows * heads].par_chunks_mut(heads)).enumerate().for_each(|(r, (out, lse_row))| {
             let (s, t) = (r / seq_len, r % seq_len);
+            let mut acc = vec![0.0f32; 2 * hd];
             for h in 0..heads {
-                let p = Pyr { kh, qkv, pk, pv, seq_len, w, heads, hd, s, h, scale, a: params[bias_off + h], c: params[bias_off + heads + h], params, corr: ext.correction };
+                let p = Pyr { kh, vh, pk, pv, seq_len, w, heads, hd, s, h, scale, a: params[bias_off + h], c: params[bias_off + heads + h], params, corr: ext.correction };
                 let q = &qh[r * 2 * w + h * 2 * hd..r * 2 * w + (h + 1) * 2 * hd];
                 let evals: Vec<PyrEval> = pyramid_select(&p, q, t, window, blocks, ext).into_iter().map(|c| pyramid_eval(&p, q, c)).collect();
                 let m = evals.iter().map(|e| e.logit).fold(f32::NEG_INFINITY, f32::max);
                 let sum: f32 = evals.iter().map(|e| (e.logit - m).exp()).sum();
                 lse_row[h] = m + sum.ln();
-                for d in 0..2 * hd {
-                    let acc: f32 = evals.iter().map(|e| (e.logit - m).exp() / sum * e.value[d]).sum();
-                    out[if d < hd { h * hd + d } else { w + h * hd + d - hd }] = acc;
+                acc.fill(0.0);
+                for e in &evals {
+                    let pe = (e.logit - m).exp() / sum;
+                    acc.iter_mut().zip(e.value.iter()).for_each(|(a, v)| *a += pe * v);
+                }
+                for (d, a) in acc.iter().enumerate() {
+                    out[if d < hd { h * hd + d } else { w + h * hd + d - hd }] = *a;
                 }
             }
         });
@@ -1233,54 +1284,72 @@ impl Backend for CpuBackend {
 
     fn pyramid_attention_backward(&self, qh: &Vec<f32>, kh: &Vec<f32>, qkv: &Vec<f32>, pk: &Vec<f32>, pv: &Vec<f32>, lse: &Vec<f32>, _att: &Vec<f32>, d_att: &Vec<f32>, rows: usize, seq_len: usize, heads: usize, hd: usize, window: usize, blocks: usize, params: &Vec<f32>, bias_off: usize, scale: f32, ext: PyramidExt, d_qh: &mut Vec<f32>, d_kh: &mut Vec<f32>, d_qkv: &mut Vec<f32>, d_pk: &mut Vec<f32>, d_pv: &mut Vec<f32>, grads: &mut Vec<f32>) {
         let w = heads * hd;
-        for r in 0..rows {
-            let (s, t) = (r / seq_len, r % seq_len);
-            for h in 0..heads {
-                let p = Pyr { kh, qkv, pk, pv, seq_len, w, heads, hd, s, h, scale, a: params[bias_off + h], c: params[bias_off + heads + h], params, corr: ext.correction };
-                let q: Vec<f32> = qh[r * 2 * w + h * 2 * hd..r * 2 * w + (h + 1) * 2 * hd].to_vec();
+        let vh = &pyramid_vh(qkv, rows, heads, hd);
+        let pg = PyrGrads::new(d_kh, d_qkv, d_pk, d_pv);
+        let d_qh_ptr = PyrGrads { d_kh: d_qh.as_mut_ptr(), ..pg };
+        // One task per (sequence, head); each returns its gradients of a_h, c_h and the correction strengths alpha.
+        let partial: Vec<(usize, Vec<f32>)> = (0..rows / seq_len * heads).into_par_iter().map(|task| {
+            let (s, h) = (task / heads, task % heads);
+            let mut local = vec![0.0f32; 2 + PYRAMID_GATE_LEVELS];
+            let p = Pyr { kh, vh, pk, pv, seq_len, w, heads, hd, s, h, scale, a: params[bias_off + h], c: params[bias_off + heads + h], params, corr: ext.correction };
+            let mut dq = vec![0.0f32; 2 * hd];
+            for t in 0..seq_len {
+                let r = s * seq_len + t;
+                let q = &qh[r * 2 * w + h * 2 * hd..r * 2 * w + (h + 1) * 2 * hd];
                 let d_o: Vec<f32> = (0..2 * hd).map(|d| d_att[r * 2 * w + if d < hd { h * hd + d } else { w + h * hd + d - hd }]).collect();
-                let cands = pyramid_select(&p, &q, t, window, blocks, ext);
-                let evals: Vec<PyrEval> = cands.iter().map(|&c| pyramid_eval(&p, &q, c)).collect();
+                let cands = pyramid_select(&p, q, t, window, blocks, ext);
+                let evals: Vec<PyrEval> = cands.iter().map(|&c| pyramid_eval(&p, q, c)).collect();
                 let prob: Vec<f32> = evals.iter().map(|e| (e.logit - lse[r * heads + h]).exp()).collect();
                 let dp: Vec<f32> = evals.iter().map(|e| dot(&d_o, &e.value)).collect();
                 let mean: f32 = prob.iter().zip(&dp).map(|(a, b)| a * b).sum();
-                let mut dq = vec![0.0f32; 2 * hd];
+                dq.fill(0.0);
                 for ((c, e), (&pc, &dpc)) in cands.iter().zip(&evals).zip(prob.iter().zip(&dp)) {
                     let ds = pc * (dpc - mean);
-                    grads[bias_off + h] += ds * c.level as f32;
+                    local[0] += ds * c.level as f32;
                     if c.level > 0 {
-                        grads[bias_off + heads + h] += ds;
+                        local[1] += ds;
                     }
                     if !c.detail {
-                        dq.iter_mut().zip(&e.key).for_each(|(g, k)| *g += scale * ds * k);
-                        pyramid_add_grad(seq_len, s, w, h, hd, c.level, c.idx, false, &q, scale * ds, d_kh, d_qkv, d_pk, d_pv);
-                        pyramid_add_grad(seq_len, s, w, h, hd, c.level, c.idx, true, &d_o, pc, d_kh, d_qkv, d_pk, d_pv);
-                        if let Some((alpha, ai)) = e.alpha {
+                        dq.iter_mut().zip(e.key.iter()).for_each(|(g, k)| *g += scale * ds * k);
+                        pyramid_add_grad(seq_len, s, w, h, hd, c.level, c.idx, false, q, scale * ds, pg);
+                        pyramid_add_grad(seq_len, s, w, h, hd, c.level, c.idx, true, &d_o, pc, pg);
+                        if let Some((alpha, _)) = e.alpha {
                             // + alpha ln cosh(u) in the score, + alpha tanh(u) D_v in the value, u = scale q . D_k.
                             let th = e.u.tanh();
                             let odv = dot(&d_o, &e.dv);
-                            grads[ai] += ds * ln_cosh(e.u) + pc * th * odv;
+                            local[2 + c.level.min(PYRAMID_GATE_LEVELS) - 1] += ds * ln_cosh(e.u) + pc * th * odv;
                             let du = alpha * (ds * th + pc * (1.0 - th * th) * odv);
                             dq.iter_mut().zip(&e.dk).for_each(|(g, k)| *g += scale * du * k);
                             let (l, i) = (c.level - 1, 2 * c.idx);
                             for (child, sign) in [(i, 0.5f32), (i + 1, -0.5)] {
-                                pyramid_add_grad(seq_len, s, w, h, hd, l, child, false, &q, sign * scale * du, d_kh, d_qkv, d_pk, d_pv);
-                                pyramid_add_grad(seq_len, s, w, h, hd, l, child, true, &d_o, sign * pc * alpha * th, d_kh, d_qkv, d_pk, d_pv);
+                                pyramid_add_grad(seq_len, s, w, h, hd, l, child, false, q, sign * scale * du, pg);
+                                pyramid_add_grad(seq_len, s, w, h, hd, l, child, true, &d_o, sign * pc * alpha * th, pg);
                             }
                         }
                     } else {
                         // logit = bias + ln cosh(u), value = tanh(u) D_v, u = scale q . D_k.
                         let th = e.u.tanh();
                         let du = ds * th + pc * (1.0 - th * th) * dot(&d_o, &e.dv);
-                        dq.iter_mut().zip(&e.key).for_each(|(g, k)| *g += scale * du * k);
+                        dq.iter_mut().zip(e.key.iter()).for_each(|(g, k)| *g += scale * du * k);
                         let (l, i) = (c.level - 1, 2 * c.idx);
                         for (child, sign) in [(i, 0.5f32), (i + 1, -0.5)] {
-                            pyramid_add_grad(seq_len, s, w, h, hd, l, child, false, &q, sign * scale * du, d_kh, d_qkv, d_pk, d_pv);
-                            pyramid_add_grad(seq_len, s, w, h, hd, l, child, true, &d_o, sign * pc * th, d_kh, d_qkv, d_pk, d_pv);
+                            pyramid_add_grad(seq_len, s, w, h, hd, l, child, false, q, sign * scale * du, pg);
+                            pyramid_add_grad(seq_len, s, w, h, hd, l, child, true, &d_o, sign * pc * th, pg);
                         }
                     }
                 }
-                d_qh[r * 2 * w + h * 2 * hd..r * 2 * w + (h + 1) * 2 * hd].copy_from_slice(&dq);
+                // Safety: row r, head h of d_qh belongs to this task only.
+                unsafe { std::ptr::copy_nonoverlapping(dq.as_ptr(), d_qh_ptr.first().add(r * 2 * w + h * 2 * hd), 2 * hd) };
+            }
+            (h, local)
+        }).collect();
+        for (h, local) in partial {
+            grads[bias_off + h] += local[0];
+            grads[bias_off + heads + h] += local[1];
+            if let Some(off) = ext.correction {
+                for l in 0..PYRAMID_GATE_LEVELS {
+                    grads[off + l * heads + h] += local[2 + l];
+                }
             }
         }
     }
@@ -1315,9 +1384,10 @@ impl Backend for CpuBackend {
                         let dk2: Vec<f32> = (0..2 * hd).map(|d| (1.0 - g) * dak[d] - gu[d]).collect();
                         let dv1: Vec<f32> = dav.iter().map(|x| g * x).collect();
                         let dv2: Vec<f32> = dav.iter().map(|x| (1.0 - g) * x).collect();
+                        let pg = PyrGrads::new(d_kh, d_qkv, d_pk, d_pv);
                         for (child, dk, dv) in [(2 * b, &dk1, &dv1), (2 * b + 1, &dk2, &dv2)] {
-                            pyramid_add_grad(seq_len, s, w, h, hd, level - 1, child, false, dk, 1.0, d_kh, d_qkv, d_pk, d_pv);
-                            pyramid_add_grad(seq_len, s, w, h, hd, level - 1, child, true, dv, 1.0, d_kh, d_qkv, d_pk, d_pv);
+                            pyramid_add_grad(seq_len, s, w, h, hd, level - 1, child, false, dk, 1.0, pg);
+                            pyramid_add_grad(seq_len, s, w, h, hd, level - 1, child, true, dv, 1.0, pg);
                         }
                     }
                 }
