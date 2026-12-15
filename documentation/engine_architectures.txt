@@ -1195,3 +1195,21 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
   zeigt aber, dass die Pyramide die Bindung deutlich schneller lernt. Nächster Schritt: Pyramide im Sprachmodell
   schneller machen (bei T 2048 war pyramid-delta 3,185 gegen 3,000 und langsamer) und ein Modell testen, das
   ganz ohne Softmax über alle Token auskommt.
+
+12j. Gekachelte Pyramiden-Kernel (14./15.12.2026, Commit 6ae819c)
+  Vorher ein CUDA-Block pro (Token, Kopf), Atomics pro (Token, Kandidat, Kanal) im Rückwärtsschritt. Jetzt ein Block
+  pro (Folge, 16 benachbarte Token, Kopf): die Vereinigung der Kandidaten der 16 Token wird in Paketen zu 16 einmal
+  in den Shared Memory geladen und für alle 16 Token genutzt (nicht passende Paare maskiert), Online-Softmax im
+  Vorwärtsschritt; rückwärts dq in Registern, dk/dv über die Kachel summiert und einmal pro Kachel addiert.
+  engine-gpu-check prüft zusätzlich ein Pyramiden-Modell mit head_dim 64 und Länge 83 (unvollständige Kachel).
+  Kaggle (T4), gleiche Einstellungen wie Runde 11 (2048 Token, Batch 4, LR 6e-4, 1,7 h):
+    GPU-Check: loss cpu 11.821952 gpu 11.821953, Gradienten 1,2e-6; head_dim 64: 21.696072 = 21.696072, 2,5e-6.
+    Architektur                      Val 1500   3000   4500   5000   Ende            Tokens/s
+    pyramid-delta, alter Kernel      3,90       3,49   3,22   -      3,185 (4910)    6.660
+    pyramid-delta, gekachelt         3,91       3,49   3,23   3,19   3,110 (5573)    7.570  (+14 %)
+    bayes-triple-delta (Fenster 512) zum Vergleich                    3,000           8.226
+    Loss nach Position (Ende): 0-256 3,136 | 256-512 3,180 | 512-1024 3,128 | 1024-2048 3,077.
+  - Gleicher Verlauf pro Schritt wie vorher (bestätigt die Rechnung), 14 % schneller, dadurch 663 Schritte mehr.
+  - Noch 8 % langsamer und 0,11 schlechter als bayes-triple-delta. Der Abstand liegt vor allem am kleinen exakten
+    Fenster (64 statt 512): Nahbereich 0-512 ist bei der Pyramide schlechter. Nächster Versuch: Pyramide mit
+    Fenster 512 (bayes-triple-pyramid512 mit Delta-Regel), jetzt mit dem schnellen Kernel.
