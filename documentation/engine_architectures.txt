@@ -1255,3 +1255,15 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
     Unterschiede liegen im Rauschen (128 Abfragen, Standardfehler etwa 0,04). Der Test war zu schwer/zu kurz,
     um die Varianten zu trennen (Runde 3 mit Folge 128, Fenster 8 und 3000 Schritten wurde gelöst).
   - Einziges Signal: gate hat den niedrigsten Loss, detail heads den höchsten (lernt langsamer).
+  MQAR Runde 5 (CPU): Folge 128, Fenster 4, B 2, 8 Paare, 3000 Schritte; 127 Abfragen.
+    Modell                        W..4W (6)  4W..16W (59)  > 16W (62)  gesamt  Loss 1000/2000/3000   Zeit
+    pyramid-delta (Vergleich)     0,17       0,22          0,19        0,20    2,06 / 1,82 / 1,76    1222 s
+    + refine 16                   0,17       0,27          0,18        0,22    2,07 / 1,85 / 1,77    1742 s
+    + detail heads 2              0,33       0,24          0,32        0,28    2,04 / 1,82 / 1,62    1246 s
+    + gate                        0,17       0,25          0,24        0,24    2,04 / 1,81 / 1,76    1172 s
+  - Auch hier löst keine Variante die Aufgabe; die Vergleichs-Pyramide, die in Runde 3 (Fenster 8) 95 % erreichte,
+    bleibt mit Fenster 4 bei 0,20. Das Lernen der Bindung ist ein plötzlicher Sprung, der hier noch nicht kam.
+  - Detail-Heads sind am weitesten (Loss 1,62, fällt zuletzt am schnellsten, > 16W 0,32); gate leicht besser als
+    die Vergleichsversion; refine bringt nichts und kostet 43 % mehr Zeit.
+  - Vorläufiges Fazit: Detail-Heads sind der vielversprechendste Kandidat (gleiche Kosten); refine wird nicht
+    weiterverfolgt. Für eine sichere Aussage braucht es längere Läufe oder Fenster 8.
