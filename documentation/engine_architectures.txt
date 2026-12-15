@@ -1225,3 +1225,33 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
     schlechter, weil 456 Schritte fehlen. Besser als die Pyramide mit Fenster 64 (Nahbereich exakt).
   - Bei Kontext 2048 bringen die Blöcke jenseits von 512 im Validierungs-Loss weiterhin nichts Messbares; ihr
     Nutzen (exakter Fernabruf, MQAR) zeigt sich erst bei längeren Folgen oder Abrufaufgaben.
+  Kaggle (15.12.2026), pyramid-delta mit Fenster 2 (fast reine Haar-Pyramide, Vorschlag des Nutzers), sonst gleich:
+    GPU-Check: loss cpu 11.821952 gpu 11.821953, Gradienten 1,2e-6.
+    Architektur                      Val 1500   3000   4500   5500   Ende            Tokens/s
+    pyramid-delta W 2, gekachelt     3,903      3,484  3,237  3,135  3,122 (5667)    7.680
+    pyramid-delta W 64, gekachelt    3,91       3,49   3,23   3,118  3,110 (5573)    7.570
+    Loss nach Position (Ende): 0-256 3,149 | 256-512 3,186 | 512-1024 3,141 | 1024-2048 3,089.
+  - Bis Schritt 4500 gleich, danach W 2 um etwa 0,015 schlechter, gleichmäßig über alle Positionen (auch 0-256).
+    Nur 1,5 % schneller. Das exakte Fenster ist also fast unwichtig, solange Blöcke den Nahbereich abdecken
+    (B = 32 Blöcke pro Ebene ist auf Ebene 0 selbst schon fast ein Fenster von 32 Token).
+
+12k. Erweiterungen der Pyramide (15.12.2026, Commit 5d15a05, auf Wunsch des Nutzers; vorerst nur CPU)
+  Drei Optionen, kombinierbar, alle mit Delta-Regel; der GPU-Pfad bricht ab, wenn eine davon aktiv ist.
+  - pyramid_refine R (Preset bayes-triple-pyramid-refine, R 16): pro Token und Kopf R-mal den Block durch seine zwei
+    Hälften ersetzen, dessen Hälften zusammen die größte Softmax-Masse haben (log(e^s1 + e^s2), also Blockscore plus
+    ln cosh des Haar-Details). Ganz verfeinert ist das exakt die volle Attention (Test, 1e-5).
+  - pyramid_detail_heads N (Preset bayes-triple-pyramid-detail, N 2 von 4): diese Köpfe sehen Blöcke ab Ebene 1 über
+    ihr Haar-Detail D = (k1 - k2)/2: Logit bias(l) + ln cosh(u), Wert tanh(u) * D_v mit u = scale * q * D_k.
+  - pyramid_gate (Preset bayes-triple-pyramid-gate): gelernter inhaltsabhängiger Filter pro Ebene und Kopf:
+    Block = k2 + g (k1 - k2), g = sigmoid(u_l,h * (k1 - k2)), dasselbe g für die Werte; Start u = 0 = Haar.
+  Gradienten aller drei gegen Differenzenquotienten geprüft (cargo test, 33 bestanden).
+  MQAR Runde 4 (CPU): Folge 256, Fenster 4, B 2, 8 Paare, 1500 Schritte, sonst wie Runde 3; 128 Abfragen.
+    Modell                        W..4W (3)  4W..16W (27)  > 16W (98)  gesamt  Loss Ende  Zeit
+    pyramid-delta (Vergleich)     0,33       0,22          0,24        0,23    2,12       1238 s
+    + refine 16                   0,33       0,30          0,21        0,23    2,15       1799 s
+    + detail heads 2              0,00       0,19          0,27        0,24    2,49       1318 s
+    + gate                        0,00       0,19          0,24        0,22    1,99       1318 s
+  - Kein Modell hat die Aufgabe in 1500 Schritten gelernt (alle knapp über der Kopier-Grenze 0,15); die
+    Unterschiede liegen im Rauschen (128 Abfragen, Standardfehler etwa 0,04). Der Test war zu schwer/zu kurz,
+    um die Varianten zu trennen (Runde 3 mit Folge 128, Fenster 8 und 3000 Schritten wurde gelöst).
+  - Einziges Signal: gate hat den niedrigsten Loss, detail heads den höchsten (lernt langsamer).
