@@ -1289,3 +1289,19 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
   - Ergebnis der Runden 4-7: keine Erweiterung zeigt einen belastbaren Vorteil; die Vorsprünge der Detail-Heads
     in Runde 5/6 lagen unterhalb der Sprungschwelle und sind nicht aussagekräftig. Für eine Entscheidung braucht
     es mehrere Seeds pro Variante.
+  MQAR Runde 8: Runde 7 mit Seeds 11 (= Runde 7), 12, 13 (engine-recall hat jetzt ein Seed-Argument).
+    Modell                        Genauigkeit Seed 11 / 12 / 13   Mittel  Sprung (Loss < 1,0)
+    pyramid-delta (Vergleich)     0,82 / 0,75 / 0,98              0,85    3 von 3 (Schritt ~2500 / ~2500 / ~2300)
+    + detail heads 2              0,27 / 0,48 / 0,80              0,52    1 von 3, spät; Seed 12 knapp davor (Loss 1,22)
+    + gate                        0,23 / 0,29 / 0,30              0,27    0 von 3
+    Loss 1500/2000/2500/3000, Seed 12: delta 1,84/1,49/1,05/0,73; detail 1,80/1,60/1,37/1,22; gate 1,95/1,84/1,81/1,78
+                              Seed 13: delta 1,69/1,23/0,34/0,11; detail 1,90/1,68/1,14/0,65; gate 1,91/1,84/1,80/1,76
+  - Kein Zufall: die Vergleichs-Pyramide lernt zuverlässig, Detail-Heads lernen dasselbe, aber deutlich später
+    (2 von 4 Köpfen ohne Mittelwerte), der inhaltsabhängige Filter verhindert das Lernen in 3000 Schritten ganz.
+  - Daraus: Details nur als Zusatz zum Mittelwert, mit Start bei der Vergleichs-Pyramide -> pyramid_detail_correction.
+
+12l. Detail-Korrektur in allen Köpfen (15.12.2026, Commit 9d971f5, auf Wunsch des Nutzers; Preset bayes-triple-pyramid-corr)
+  Jeder Block-Kandidat ab Ebene 1 behält seinen Mittelwert und bekommt das Haar-Detail als Korrektur mit gelernter
+  Stärke alpha pro Ebene und Kopf: Score + alpha ln cosh(u), Wert + alpha tanh(u) D_v, u = scale q . D_k.
+  alpha = 0 am Start (= Vergleichs-Pyramide, getestet); alpha = 1 auf Ebene 1 = exakt die Softmax über die zwei
+  Token (getestet: Folge 4, Fenster 2 gleich voller Attention). Gradienten geprüft. Nur CPU.
