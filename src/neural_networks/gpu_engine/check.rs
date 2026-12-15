@@ -38,7 +38,14 @@ pub struct Comparison {
 /// with `distill`, of the distillation pass (`Model::distill`) instead of the language-model loss.
 pub fn compare_backends(backend: CudaBackend, config: &EngineConfig, grad_scale: f32, distill: bool) -> Comparison {
     let mut cpu = Model::new(CpuBackend, config.clone(), 3);
-    let params = cpu.params.clone();
+    let mut params = cpu.params.clone();
+    // Detail-correction strengths start at 0: move them away so that every path of the correction is compared.
+    for seg in cpu.layout.segments.iter().filter(|s| s.name.contains("pyramid_corr")) {
+        for (k, p) in params[seg.offset..seg.offset + seg.len()].iter_mut().enumerate() {
+            *p = 0.3 + 0.2 * (k % 5) as f32;
+        }
+    }
+    cpu = Model::from_parameters(CpuBackend, config.clone(), &params);
     let mut gpu = Model::from_parameters(backend, config.clone(), &params);
     cpu.distill = distill;
     gpu.distill = distill;

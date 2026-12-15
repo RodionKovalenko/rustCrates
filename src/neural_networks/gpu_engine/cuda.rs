@@ -488,17 +488,19 @@ impl Backend for CudaBackend {
     }
 
     fn pyramid_attention(&self, qh: &CudaSlice<f32>, kh: &CudaSlice<f32>, qkv: &CudaSlice<f32>, pk: &CudaSlice<f32>, pv: &CudaSlice<f32>, rows: usize, seq_len: usize, heads: usize, hd: usize, window: usize, blocks: usize, params: &CudaSlice<f32>, bias_off: usize, scale: f32, ext: PyramidExt, att: &mut CudaSlice<f32>, lse: &mut CudaSlice<f32>) {
-        assert_eq!(ext, PyramidExt::default(), "pyramid_refine / pyramid_detail_heads: CPU only for now");
+        assert_eq!(PyramidExt { correction: None, ..ext }, PyramidExt::default(), "pyramid_refine / pyramid_detail_heads: CPU only for now");
+        let corr = ext.correction.map_or(-1i64, |o| o as i64);
         let cfg = pyramid_launch(rows, seq_len, heads, hd);
         let a = [seq_len, heads, hd, window, blocks, bias_off].map(|x| x as i64);
-        unsafe { self.stream.launch_builder(self.f("pyramid_tile_fwd")).arg(qh).arg(kh).arg(qkv).arg(pk).arg(pv).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(params).arg(&a[5]).arg(&scale).arg(att).arg(lse).launch(cfg) }.expect("pyramid_tile_fwd");
+        unsafe { self.stream.launch_builder(self.f("pyramid_tile_fwd")).arg(qh).arg(kh).arg(qkv).arg(pk).arg(pv).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(params).arg(&a[5]).arg(&corr).arg(&scale).arg(att).arg(lse).launch(cfg) }.expect("pyramid_tile_fwd");
     }
 
     fn pyramid_attention_backward(&self, qh: &CudaSlice<f32>, kh: &CudaSlice<f32>, qkv: &CudaSlice<f32>, pk: &CudaSlice<f32>, pv: &CudaSlice<f32>, lse: &CudaSlice<f32>, att: &CudaSlice<f32>, d_att: &CudaSlice<f32>, rows: usize, seq_len: usize, heads: usize, hd: usize, window: usize, blocks: usize, params: &CudaSlice<f32>, bias_off: usize, scale: f32, ext: PyramidExt, d_qh: &mut CudaSlice<f32>, d_kh: &mut CudaSlice<f32>, d_qkv: &mut CudaSlice<f32>, d_pk: &mut CudaSlice<f32>, d_pv: &mut CudaSlice<f32>, grads: &mut CudaSlice<f32>) {
-        assert_eq!(ext, PyramidExt::default(), "pyramid_refine / pyramid_detail_heads: CPU only for now");
+        assert_eq!(PyramidExt { correction: None, ..ext }, PyramidExt::default(), "pyramid_refine / pyramid_detail_heads: CPU only for now");
+        let corr = ext.correction.map_or(-1i64, |o| o as i64);
         let cfg = pyramid_launch(rows, seq_len, heads, hd);
         let a = [seq_len, heads, hd, window, blocks, bias_off].map(|x| x as i64);
-        unsafe { self.stream.launch_builder(self.f("pyramid_tile_bwd")).arg(qh).arg(kh).arg(qkv).arg(pk).arg(pv).arg(att).arg(lse).arg(d_att).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(params).arg(&a[5]).arg(&scale).arg(d_qh).arg(d_kh).arg(d_qkv).arg(d_pk).arg(d_pv).arg(grads).launch(cfg) }.expect("pyramid_tile_bwd");
+        unsafe { self.stream.launch_builder(self.f("pyramid_tile_bwd")).arg(qh).arg(kh).arg(qkv).arg(pk).arg(pv).arg(att).arg(lse).arg(d_att).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(params).arg(&a[5]).arg(&corr).arg(&scale).arg(d_qh).arg(d_kh).arg(d_qkv).arg(d_pk).arg(d_pv).arg(grads).launch(cfg) }.expect("pyramid_tile_bwd");
     }
 
     fn pyramid_build_backward(&self, _kh: &CudaSlice<f32>, _qkv: &CudaSlice<f32>, _pk: &CudaSlice<f32>, _pv: &CudaSlice<f32>, _params: &CudaSlice<f32>, gate: Option<usize>, rows: usize, seq_len: usize, heads: usize, hd: usize, d_pk: &mut CudaSlice<f32>, d_pv: &mut CudaSlice<f32>, d_kh: &mut CudaSlice<f32>, d_qkv: &mut CudaSlice<f32>, _grads: &mut CudaSlice<f32>) {

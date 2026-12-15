@@ -1438,6 +1438,42 @@ __device__ __forceinline__ float pyr_half_reduce(float x, int op) {
     return x;
 }
 
+// Detail correction (EngineConfig::pyramid_detail_correction): strengths alpha per level (first PT_CORRL levels,
+// higher levels share the last) and head at params[corr + (min(l, PT_CORRL) - 1) heads + h]; corr < 0: off. The
+// Haar detail D = (first half - second half) / 2 of candidate c is read from its two children (level l - 1).
+#define PT_CORRL 16
+
+__device__ __forceinline__ float pyr_ln_cosh(float u) {
+    const float a = fabsf(u);
+    return a + log1pf(__expf(-2.0f * a)) - 0.69314718f;
+}
+
+// Row of the first child (level l - 1) of candidate c of the current chunk (level l >= 1).
+__device__ __forceinline__ i64 pyr_child_row(const PyrTile& tl, i64 s, i64 seq_len, int c) {
+    const int l = tl.cl[c];
+    return s * seq_len + (l == 1 ? 0 : tl.off[l - 1]) + 2 * (i64)tl.cb[c];
+}
+
+__device__ __forceinline__ float pyr_detail_key(const float* kh, const float* pk, int l, i64 r1, i64 w, i64 h, i64 hd, int d) {
+    const float* src = l == 1 ? kh : pk;
+    return 0.5f * (src[r1 * 2 * w + h * 2 * hd + d] - src[(r1 + 1) * 2 * w + h * 2 * hd + d]);
+}
+
+__device__ __forceinline__ float pyr_detail_value(const float* qkv, const float* pv, int l, i64 r1, i64 w, i64 h, i64 hd, int d) {
+    return 0.5f * (pyr_value(qkv, pv, l - 1, r1, w, h, hd, d) - pyr_value(qkv, pv, l - 1, r1 + 1, w, h, hd, d));
+}
+
+// Adds g (key, value: false) or g (value) to child entry (level l - 1, first child row r1 + k) of head h.
+__device__ __forceinline__ void pyr_child_add(float* d_kh, float* d_qkv, float* d_pk, float* d_pv, int l, i64 row, bool value, i64 w, i64 h, i64 hd, int d, float g) {
+    if (g == 0.0f) return;
+    if (l == 1) {
+        if (value) atomicAdd(d_qkv + row * 6 * w + (d < hd ? 2 * w + h * hd + d : 5 * w + h * hd + d - hd), g);
+        else atomicAdd(d_kh + row * 2 * w + h * 2 * hd + d, g);
+    } else {
+        atomicAdd((value ? d_pv : d_pk) + row * 2 * w + h * 2 * hd + d, g);
+    }
+}
+
 extern "C" __global__ void pyramid_build_level(const float* kh, const float* qkv, float* pk, float* pv, i64 seqs, i64 seq_len, i64 heads, i64 hd, i64 level) {
     const i64 w = heads * hd, n = seq_len >> level, total = seqs * n * 2 * w;
     for (i64 i = blockIdx.x * (i64)blockDim.x + threadIdx.x; i < total; i += (i64)gridDim.x * blockDim.x) {
@@ -1484,12 +1520,13 @@ extern "C" __global__ void pyramid_build_level_backward(float* d_pk, float* d_pv
 
 // Tiled forward pass: grid (sequences x tiles x heads), PT_THREADS threads; thread = (query q = tid / 16, candidate
 // c = tid % 16) for the scores, (query, channel) pairs for the output.
-extern "C" __global__ void __launch_bounds__(PT_THREADS) pyramid_tile_fwd(const float* qh, const float* kh, const float* qkv, const float* pk, const float* pv, i64 seq_len, i64 heads, i64 hd, i64 window, i64 blocks, const float* params, i64 bias_off, float scale, float* att, float* lse) {
+extern "C" __global__ void __launch_bounds__(PT_THREADS) pyramid_tile_fwd(const float* qh, const float* kh, const float* qkv, const float* pk, const float* pv, i64 seq_len, i64 heads, i64 hd, i64 window, i64 blocks, const float* params, i64 bias_off, i64 corr, float scale, float* att, float* lse) {
     __shared__ PyrTile tl;
     __shared__ float qs[PT_Q][PT_DS];
     __shared__ float ks[PT_C][PT_DS];
     __shared__ float vs[PT_C][PT_DS];
     __shared__ float ps[PT_Q][PT_C + 1];
+    __shared__ float cv[PT_Q][PT_C + 1];
     __shared__ float ms[PT_Q], ls[PT_Q], al[PT_Q];
     const i64 tiles = (seq_len + PT_Q - 1) / PT_Q, h = blockIdx.x % heads, st = blockIdx.x / heads;
     const i64 s = st / tiles, t0 = (st % tiles) * PT_Q, w = heads * hd;
@@ -1511,13 +1548,23 @@ extern "C" __global__ void __launch_bounds__(PT_THREADS) pyramid_tile_fwd(const 
         pyr_tile_chunk(tl, c0);
         pyr_tile_load(tl, kh, qkv, pk, pv, s, seq_len, w, h, hd, ks, vs);
         const bool ok = pyr_tile_valid(tl, q, c);
-        float sc = __int_as_float(0xff800000);
+        float sc = __int_as_float(0xff800000), coef = 0.0f;
         if (ok) {
             float dot = 0.0f;
             for (int d = 0; d < d2; d++) dot += qs[q][d] * ks[c][d];
             const int l = tl.cl[c];
             sc = scale * dot + (0.69314718f + a) * l + (l > 0 ? cbias : 0.0f);
+            if (corr >= 0 && l > 0) {
+                // + alpha ln cosh(u) in the score, + alpha tanh(u) D_v in the value, u = scale q . D_k.
+                const i64 r1 = pyr_child_row(tl, s, seq_len, c);
+                float du = 0.0f;
+                for (int d = 0; d < d2; d++) du += qs[q][d] * pyr_detail_key(kh, pk, l, r1, w, h, hd, d);
+                const float u = scale * du, ac = params[corr + (min(l, PT_CORRL) - 1) * heads + h];
+                sc += ac * pyr_ln_cosh(u);
+                coef = ac * tanhf(u);
+            }
         }
+        cv[q][c] = coef;
         const float mold = ms[q], mnew = fmaxf(mold, pyr_half_reduce(sc, 1));
         const float p = ok ? __expf(sc - mnew) : 0.0f;
         const float sum = pyr_half_reduce(p, 0), alpha = __expf(mold - mnew);
@@ -1534,7 +1581,12 @@ extern "C" __global__ void __launch_bounds__(PT_THREADS) pyramid_tile_fwd(const 
             if (idx < PT_Q * d2) {
                 const int qq = idx / d2, d = idx % d2;
                 float acc = o[i] * al[qq];
-                for (int cc = 0; cc < PT_C; cc++) acc += ps[qq][cc] * vs[cc][d];
+                for (int cc = 0; cc < PT_C; cc++) {
+                    float v = vs[cc][d];
+                    const float k = cv[qq][cc];
+                    if (k != 0.0f) v += k * pyr_detail_value(qkv, pv, tl.cl[cc], pyr_child_row(tl, s, seq_len, cc), w, h, hd, d);
+                    acc += ps[qq][cc] * v;
+                }
                 o[i] = acc;
             }
         }
@@ -1552,7 +1604,7 @@ extern "C" __global__ void __launch_bounds__(PT_THREADS) pyramid_tile_fwd(const 
 
 // Tiled backward pass: p = exp(score - lse), ds = p (dp - d_att . att); dq = scale Σ ds k (registers), dk = scale
 // Σ_q ds q and dv = Σ_q p d_att over the tile's queries, added to global memory once per tile and candidate.
-extern "C" __global__ void __launch_bounds__(PT_THREADS) pyramid_tile_bwd(const float* qh, const float* kh, const float* qkv, const float* pk, const float* pv, const float* att, const float* lse, const float* d_att, i64 seq_len, i64 heads, i64 hd, i64 window, i64 blocks, const float* params, i64 bias_off, float scale, float* d_qh, float* d_kh, float* d_qkv, float* d_pk, float* d_pv, float* grads) {
+extern "C" __global__ void __launch_bounds__(PT_THREADS) pyramid_tile_bwd(const float* qh, const float* kh, const float* qkv, const float* pk, const float* pv, const float* att, const float* lse, const float* d_att, i64 seq_len, i64 heads, i64 hd, i64 window, i64 blocks, const float* params, i64 bias_off, i64 corr, float scale, float* d_qh, float* d_kh, float* d_qkv, float* d_pk, float* d_pv, float* grads) {
     __shared__ PyrTile tl;
     __shared__ float qs[PT_Q][PT_DS];
     __shared__ float dos[PT_Q][PT_DS];
@@ -1560,6 +1612,9 @@ extern "C" __global__ void __launch_bounds__(PT_THREADS) pyramid_tile_bwd(const 
     __shared__ float vs[PT_C][PT_DS];
     __shared__ float ps[PT_Q][PT_C + 1];
     __shared__ float dss[PT_Q][PT_C + 1];
+    __shared__ float dus[PT_Q][PT_C + 1];
+    __shared__ float pts[PT_Q][PT_C + 1];
+    __shared__ float gal[PT_CORRL];
     __shared__ float dd[PT_Q], ll[PT_Q];
     __shared__ float red[2][PT_THREADS / 32];
     const i64 tiles = (seq_len + PT_Q - 1) / PT_Q, h = blockIdx.x % heads, st = blockIdx.x / heads;
@@ -1573,6 +1628,7 @@ extern "C" __global__ void __launch_bounds__(PT_THREADS) pyramid_tile_bwd(const 
         qs[qq][d] = in ? qh[row * 2 * w + h * d2 + d] : 0.0f;
         dos[qq][d] = in ? d_att[row * 2 * w + (d < hd ? h * hd + d : w + h * hd + d - hd)] : 0.0f;
     }
+    if (tid < PT_CORRL) gal[tid] = 0.0f;
     {
         // d_att . att per query: lanes c of query q over the channels c, c + 16, ...
         const i64 row = s * seq_len + t0 + q;
@@ -1597,7 +1653,7 @@ extern "C" __global__ void __launch_bounds__(PT_THREADS) pyramid_tile_bwd(const 
     for (int c0 = 0; c0 < tl.total; c0 += PT_C) {
         pyr_tile_chunk(tl, c0);
         pyr_tile_load(tl, kh, qkv, pk, pv, s, seq_len, w, h, hd, ks, vs);
-        float p = 0.0f, ds = 0.0f;
+        float p = 0.0f, ds = 0.0f, du = 0.0f, pt = 0.0f;
         if (pyr_tile_valid(tl, q, c)) {
             float dot = 0.0f, dp = 0.0f;
             for (int d = 0; d < d2; d++) {
@@ -1605,20 +1661,47 @@ extern "C" __global__ void __launch_bounds__(PT_THREADS) pyramid_tile_bwd(const 
                 dp += dos[q][d] * vs[c][d];
             }
             const int l = tl.cl[c];
-            p = __expf(scale * dot + (0.69314718f + a) * l + (l > 0 ? cbias : 0.0f) - ll[q]);
+            float sc = scale * dot + (0.69314718f + a) * l + (l > 0 ? cbias : 0.0f);
+            const bool cor = corr >= 0 && l > 0;
+            float u = 0.0f, ac = 0.0f, th = 0.0f, odv = 0.0f;
+            if (cor) {
+                const i64 r1 = pyr_child_row(tl, s, seq_len, c);
+                float uq = 0.0f;
+                for (int d = 0; d < d2; d++) {
+                    uq += qs[q][d] * pyr_detail_key(kh, pk, l, r1, w, h, hd, d);
+                    odv += dos[q][d] * pyr_detail_value(qkv, pv, l, r1, w, h, hd, d);
+                }
+                u = scale * uq;
+                ac = params[corr + (min(l, PT_CORRL) - 1) * heads + h];
+                th = tanhf(u);
+                sc += ac * pyr_ln_cosh(u);
+                dp += ac * th * odv;
+            }
+            p = __expf(sc - ll[q]);
             ds = p * (dp - dd[q]);
             ga += ds * l;
             gc += l > 0 ? ds : 0.0f;
+            if (cor) {
+                du = ac * (ds * th + p * (1.0f - th * th) * odv);
+                pt = p * ac * th;
+                atomicAdd(&gal[min(l, PT_CORRL) - 1], ds * pyr_ln_cosh(u) + p * th * odv);
+            }
         }
         ps[q][c] = p;
         dss[q][c] = ds;
+        dus[q][c] = du;
+        pts[q][c] = pt;
         __syncthreads();
         for (int i = 0; i < PT_PER_THREAD; i++) {
             const int idx = tid + i * PT_THREADS;
             if (idx < PT_Q * d2) {
                 const int qq = idx / d2, d = idx % d2;
                 float acc = 0.0f;
-                for (int cc = 0; cc < PT_C; cc++) acc += dss[qq][cc] * ks[cc][d];
+                for (int cc = 0; cc < PT_C; cc++) {
+                    acc += dss[qq][cc] * ks[cc][d];
+                    const float g = dus[qq][cc];
+                    if (g != 0.0f) acc += g * pyr_detail_key(kh, pk, tl.cl[cc], pyr_child_row(tl, s, seq_len, cc), w, h, hd, d);
+                }
                 dq[i] += acc;
             }
         }
@@ -1637,6 +1720,19 @@ extern "C" __global__ void __launch_bounds__(PT_THREADS) pyramid_tile_bwd(const 
             } else {
                 if (gk != 0.0f) atomicAdd(d_pk + row * 2 * w + h * d2 + d, scale * gk);
                 if (gv != 0.0f) atomicAdd(d_pv + row * 2 * w + h * d2 + d, gv);
+            }
+            if (corr >= 0 && l > 0) {
+                // D = (first - second) / 2: +/- half of the detail gradients to the two children.
+                float gdk = 0.0f, gdv = 0.0f;
+                for (int qq = 0; qq < PT_Q; qq++) {
+                    gdk += dus[qq][cc] * qs[qq][d];
+                    gdv += pts[qq][cc] * dos[qq][d];
+                }
+                const i64 r1 = pyr_child_row(tl, s, seq_len, cc);
+                pyr_child_add(d_kh, d_qkv, d_pk, d_pv, l, r1, false, w, h, hd, d, 0.5f * scale * gdk);
+                pyr_child_add(d_kh, d_qkv, d_pk, d_pv, l, r1 + 1, false, w, h, hd, d, -0.5f * scale * gdk);
+                pyr_child_add(d_kh, d_qkv, d_pk, d_pv, l, r1, true, w, h, hd, d, 0.5f * gdv);
+                pyr_child_add(d_kh, d_qkv, d_pk, d_pv, l, r1 + 1, true, w, h, hd, d, -0.5f * gdv);
             }
         }
         __syncthreads();
@@ -1666,4 +1762,5 @@ extern "C" __global__ void __launch_bounds__(PT_THREADS) pyramid_tile_bwd(const 
         atomicAdd(grads + bias_off + h, sa);
         atomicAdd(grads + bias_off + heads + h, sc);
     }
+    if (corr >= 0 && tid < PT_CORRL && gal[tid] != 0.0f) atomicAdd(grads + corr + tid * heads + h, gal[tid]);
 }

@@ -189,7 +189,7 @@ pub struct EngineConfig {
     /// Pyramid attention: every block-mean candidate of level >= 1 keeps its mean and adds its Haar detail as a
     /// correction with a learned strength alpha per level and head (0 at the start = plain pyramid): score
     /// + alpha ln cosh(u), value + alpha tanh(u) D_v, u = scale Re(q conj D_k); alpha = 1 on level 1 is exactly the
-    /// softmax over the two tokens. CPU only for now.
+    /// softmax over the two tokens. CPU and tiled CUDA kernels.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pyramid_detail_correction: bool,
     #[serde(default)]
@@ -401,6 +401,7 @@ impl EngineConfig {
             "bayes-triple-pyramid-refine" => Some(Self { pyramid_refine: 16, ..Self::preset("bayes-triple-pyramid-delta").unwrap() }),
             "bayes-triple-pyramid-detail" => Some(Self { pyramid_detail_heads: 2, ..Self::preset("bayes-triple-pyramid-delta").unwrap() }),
             "bayes-triple-pyramid-gate" => Some(Self { pyramid_gate: true, ..Self::preset("bayes-triple-pyramid-delta").unwrap() }),
+            "bayes-triple-pyramid512-corr" => Some(Self { pyramid_detail_correction: true, ..Self::preset("bayes-triple-pyramid512").unwrap() }),
             "bayes-triple-pyramid-corr" => Some(Self { pyramid_detail_correction: true, ..Self::preset("bayes-triple-pyramid-delta").unwrap() }),
             "bayes-triple-local" => Some(Self { window: 64, ..Self::preset("bayes-triple").unwrap() }),
             "bayes-noattn" => Some(Self { bayes_layers: BayesLayers::NoAttention, factorized_head: true, ..Self::preset("herm-wo-all").unwrap() }),
