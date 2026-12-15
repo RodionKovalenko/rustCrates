@@ -394,17 +394,18 @@ fn engine_bench_command(args: &[String]) -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
-/// engine-recall <arch> [steps] [seq_len] [window] [pairs] [blocks]: MQAR recall of a small model of the architecture.
+/// engine-recall <arch> [steps] [seq_len] [window] [pairs] [blocks] [seed]: MQAR recall of a small model of the architecture.
 fn engine_recall_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use neural_networks::neural_networks::gpu_engine::{backend::Backend, recall::{recall_config, train_recall, RecallSettings, BUCKETS, VALUES}};
-    let arch = args.get(2).ok_or("engine-recall <arch> [steps] [seq_len] [window] [pairs] [blocks]")?.clone();
+    let arch = args.get(2).ok_or("engine-recall <arch> [steps] [seq_len] [window] [pairs] [blocks] [seed]")?.clone();
     let num = |i: usize, default: usize| -> Result<usize, Box<dyn std::error::Error>> { Ok(args.get(i).map(|v| v.parse()).transpose()?.unwrap_or(default)) };
     let (steps, seq_len, window, pairs, blocks) = (num(3, 2000)?, num(4, 128)?, num(5, 8)?, num(6, 8)?, num(7, 0)?);
+    let seed = num(8, 11)? as u64;
     let config = recall_config(&arch, seq_len, window, blocks).ok_or_else(|| format!("unknown architecture {arch}"))?;
-    let settings = RecallSettings { pairs, steps, batch: 16, learning_rate: 1e-3, eval_sequences: 32, seed: 11 };
+    let settings = RecallSettings { pairs, steps, batch: 16, learning_rate: 1e-3, eval_sequences: 32, seed };
     fn run<B: Backend>(backend: B, arch: &str, config: neural_networks::neural_networks::gpu_engine::model::EngineConfig, settings: &RecallSettings) {
         let w = config.window;
-        println!("MQAR {arch}: seq {} window {w} pyramid blocks {} pairs {} steps {}", config.seq_len, config.pyramid_blocks, settings.pairs, settings.steps);
+        println!("MQAR {arch}: seq {} window {w} pyramid blocks {} pairs {} steps {} seed {}", config.seq_len, config.pyramid_blocks, settings.pairs, settings.steps, settings.seed);
         let started = std::time::Instant::now();
         let result = train_recall(backend, config, settings, |line| println!("  {line}"));
         let copy = 1.0 / (settings.pairs as f64 - 0.5 * ((settings.pairs / 2).max(1) as f64 - 1.0)).max(1.0);
