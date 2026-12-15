@@ -1277,3 +1277,15 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
     Mittelung). Mit B = 2 hat in 3000 Schritten keine Variante den Sprung geschafft.
   - Detail-Heads liegen in Runde 5 und 6 vorn (0,28 / 0,27 gegen 0,20 / 0,20), aber knapp über dem Rauschen.
   - Nächster Test: B = 8 (mittlere Mittelung), damit die Vergleichs-Pyramide an der Grenze liegt.
+  MQAR Runde 7 (CPU): Folge 128, Fenster 8, B 8, 3000 Schritte; 127 Abfragen.
+    Modell                        W..4W (18)  4W..16W (109)  gesamt  Loss 1500/2000/2500/3000       Zeit
+    pyramid-delta (Vergleich)     0,67        0,84           0,82    1,89 / 1,66 / 0,87 / 0,57      1150 s
+    + detail heads 2              0,28        0,27           0,27    1,94 / 1,83 / 1,79 / 1,77      1232 s
+    + gate                        0,28        0,22           0,23    1,91 / 1,81 / 1,77 / 1,76      1127 s
+  - Mit B 8 macht die Vergleichs-Pyramide zwischen Schritt 2000 und 2500 den Sprung (82 %); Detail-Heads und gate
+    nicht. gate rechnet beim Start genau wie die Vergleichs-Pyramide (u = 0), springt aber nicht: der Zeitpunkt
+    des Sprungs hängt stark vom Zufall ab (nur ein Seed pro Lauf). Detail-Heads nehmen 2 von 4 Köpfen die
+    Mittelwerte weg; das kann den Sprung verzögern.
+  - Ergebnis der Runden 4-7: keine Erweiterung zeigt einen belastbaren Vorteil; die Vorsprünge der Detail-Heads
+    in Runde 5/6 lagen unterhalb der Sprungschwelle und sind nicht aussagekräftig. Für eine Entscheidung braucht
+    es mehrere Seeds pro Variante.
