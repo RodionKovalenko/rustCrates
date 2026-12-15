@@ -1267,3 +1267,13 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
     die Vergleichsversion; refine bringt nichts und kostet 43 % mehr Zeit.
   - Vorläufiges Fazit: Detail-Heads sind der vielversprechendste Kandidat (gleiche Kosten); refine wird nicht
     weiterverfolgt. Für eine sichere Aussage braucht es längere Läufe oder Fenster 8.
+  MQAR Runde 6 (CPU): Folge 128, Fenster 8, B 2, 3000 Schritte; 127 Abfragen (keine jenseits 16W).
+    Modell                        W..4W (18)  4W..16W (109)  gesamt  Loss 1000/2000/3000   Zeit
+    pyramid-delta (Vergleich)     0,33        0,18           0,20    2,05 / 1,84 / 1,76    1118 s
+    + detail heads 2              0,28        0,27           0,27    2,06 / 1,83 / 1,75    1174 s
+    + gate                        0,28        0,22           0,23    2,03 / 1,82 / 1,76    1106 s
+  - Auch mit Fenster 8 löst die Vergleichs-Pyramide die Aufgabe nicht. Grund: Runde 3 lief mit dem Preset-Wert
+    B = 32 Blöcke pro Ebene (bei T 128 fast alles exakt, nahe voller Attention); Runden 4-6 mit B = 2 (starke
+    Mittelung). Mit B = 2 hat in 3000 Schritten keine Variante den Sprung geschafft.
+  - Detail-Heads liegen in Runde 5 und 6 vorn (0,28 / 0,27 gegen 0,20 / 0,20), aber knapp über dem Rauschen.
+  - Nächster Test: B = 8 (mittlere Mittelung), damit die Vergleichs-Pyramide an der Grenze liegt.
