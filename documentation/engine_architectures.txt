@@ -1329,3 +1329,26 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
   - 17 % langsamer (Details werden pro Kandidat aus dem globalen Speicher gelesen), dadurch 830 Schritte weniger.
   - Der MQAR-Vorteil (Fernabruf) zeigt sich im Validierungs-Loss bei 2048 nicht; prüfen ließe er sich nur bei
     längeren Folgen oder mit einer Abruf-Auswertung. Vorerst bleibt bayes-triple-delta das beste Sprachmodell.
+  Nachtrag (16.12.2026): schnellerer Kernel (Commit 2d7ad8d: Details werden mit den Schlüsseln/Werten in den Shared
+  Memory geladen) und zwei weitere Kaggle-Läufe, gleiche Einstellungen (2048 Token, Batch 4, LR 6e-4, 1,7 h).
+    GPU-Check (beide Läufe): loss cpu = gpu 11.795597, Gradienten 1,56e-6; head_dim 64: 21.662169 = 21.662169,
+    2,9e-6.
+    Architektur                          Val 1500   3000   4500   Ende            Tokens/s
+    pyramid-corr (W64 + Delta + Korr.)   3,908      3,495  3,228  3,109 (5501)    7.478
+    pyramid-delta W64, gekachelt         3,91       3,49   3,23   3,110 (5573)    7.570
+    pyramid512-delta-corr                3,906      3,464  3,165  3,165 (4501)    6.118
+    bayes-triple-delta (Band 512)        3,90       3,463  3,172  3,000 (6037)    8.226
+    pyramid512 (ohne Delta), gekachelt   3,914      3,428  3,118  3,072 (4966)    6.735
+    Loss nach Position (Ende): pyramid-corr 3,142 | 3,176 | 3,119 | 3,079;
+                               pyramid512-delta-corr 3,217 | 3,236 | 3,180 | 3,128.
+  - Der neue Kernel kostet fast nichts mehr: W64 mit Korrektur nur 1,2 % langsamer als ohne (vorher 17 %).
+  - Pro Schritt bringt die Korrektur im Sprachmodell nichts: pyramid-corr liegt auf der Kurve von pyramid-delta W64
+    (+-0,008), pyramid512-delta-corr auf der Kurve von bayes-triple-delta (3,464 / 3,165 gegen 3,463 / 3,172).
+    Damit tragen bei 2048 Token weder die Pyramiden-Blöcke jenseits des Fensters noch ihre Details messbar bei;
+    Fenster 512 + Bayes-Zustand decken den Kontext schon ab.
+  - Vorhersage gegen Ergebnis: Tempo W64-corr besser als erwartet (7.478 statt 6.900-7.200), Loss knapp schlechter
+    (3,109 statt 3,07-3,10); 512-delta-corr langsamer (6.118 statt 6.200-6.500) und deutlich schlechter (3,165 statt
+    3,05-3,07), weil die Korrektur pro Schritt nicht hilft und der Lauf 1.500 Schritte weniger schafft.
+  - Folgerung: bestes Modell bleibt bayes-triple-delta (3,000, 8.226 Tokens/s). Die Pyramide samt Korrektur bleibt
+    eine Option für deutlich längere Kontexte (MQAR-Vorteil), nicht für 2048. Nächster Schritt (Absprache):
+    Ausgabeschicht für die CPU-Generierung auf bayes-triple-delta testen, Vokabular bleibt 50.282 (multilingual).
