@@ -18,6 +18,7 @@ use super::backend::{bayes_scratch_len, Backend, Gemm, Rope, DISTILL_FLOOR, HEDG
 use crate::neural_networks::network_layers::wavelet_network::decompose_in_wavelet_2d_levels;
 
 pub mod real;
+pub mod decode;
 
 /// Scales (dilations 1, 2, 4, ... 2^(scales - 1)) and taps per scale of the wavelet mixer: reach
 /// (taps - 1) 2^(scales - 1) + 1 = 449 positions.
@@ -1483,31 +1484,37 @@ impl<B: Backend> Model<B> {
         let mut ws = self.workspace(1);
         self.forward(&mut ws, &inputs);
         self.config.seq_len = full;
-        let (b, l, w, v) = (&self.backend, &self.layout, self.config.width, self.config.vocab_size);
         let position = context.len() - 1;
-        let x = if l.final_norm.is_some() { &ws.final_normed } else { &ws.final_x };
+        let x = if self.layout.final_norm.is_some() { &ws.final_normed } else { &ws.final_x };
+        let logits = self.row_logits(x, position, &mut ws.logits, &mut ws.real);
+        self.workspace = Some(ws);
+        logits
+    }
+
+    /// Logits (or log-probabilities with a factorized or torus head) of the final hidden row `position` of `x`;
+    /// `logits` holds at least `vocab_size` floats, `real` at least `width`.
+    fn row_logits(&self, x: &B::Buf, position: usize, logits_buf: &mut B::Buf, real: &mut B::Buf) -> Vec<f32> {
+        let (b, l, w, v) = (&self.backend, &self.layout, self.config.width, self.config.vocab_size);
         if self.config.torus_head {
-            let log_probs = self.torus_log_probs(x, position);
-            self.workspace = Some(ws);
-            return log_probs;
+            return self.torus_log_probs(x, position);
         }
         if self.config.tied_head {
             // Re<x, e_v> = x_re . Er_v + x_im . Ei_v
-            b.gemm(&Gemm::new(1, v, w, false, true).ld(2 * w, w, v).offsets(position * 2 * w, l.embedding_re, 0), x, &self.params, &mut ws.logits);
-            b.gemm(&Gemm::new(1, v, w, false, true).ld(2 * w, w, v).offsets(position * 2 * w + w, l.embedding_im, 0).accumulate(), x, &self.params, &mut ws.logits);
+            b.gemm(&Gemm::new(1, v, w, false, true).ld(2 * w, w, v).offsets(position * 2 * w, l.embedding_re, 0), x, &self.params, logits_buf);
+            b.gemm(&Gemm::new(1, v, w, false, true).ld(2 * w, w, v).offsets(position * 2 * w + w, l.embedding_im, 0).accumulate(), x, &self.params, logits_buf);
         } else {
-            b.gemm(&Gemm::new(1, w, 2 * w, false, false).offsets(position * 2 * w, l.ctl, 0), x, &self.params, &mut ws.real);
-            b.gemm(&Gemm::new(1, v, w, false, false).offsets(0, l.head, 0), &ws.real, &self.params, &mut ws.logits);
+            b.gemm(&Gemm::new(1, w, 2 * w, false, false).offsets(position * 2 * w, l.ctl, 0), x, &self.params, real);
+            b.gemm(&Gemm::new(1, v, w, false, false).offsets(0, l.head, 0), real, &self.params, logits_buf);
         }
-        b.add_row_vector(&mut ws.logits, 1, v, &self.params, l.head_bias);
-        let mut logits = b.download(&ws.logits);
+        b.add_row_vector(logits_buf, 1, v, &self.params, l.head_bias);
+        let mut logits = b.download(logits_buf);
         logits.truncate(v);
         if let Some(g) = l.groups {
             // log P(v) = log P(a) + log P(b | a): group log-softmax plus the log-softmax within each group.
-            b.gemm(&Gemm::new(1, g.count, w, false, true).ld(2 * w, w, g.count).offsets(position * 2 * w, g.re, 0), x, &self.params, &mut ws.logits);
-            b.gemm(&Gemm::new(1, g.count, w, false, true).ld(2 * w, w, g.count).offsets(position * 2 * w + w, g.im, 0).accumulate(), x, &self.params, &mut ws.logits);
-            b.add_row_vector(&mut ws.logits, 1, g.count, &self.params, g.bias);
-            let mut group_logits = b.download(&ws.logits);
+            b.gemm(&Gemm::new(1, g.count, w, false, true).ld(2 * w, w, g.count).offsets(position * 2 * w, g.re, 0), x, &self.params, logits_buf);
+            b.gemm(&Gemm::new(1, g.count, w, false, true).ld(2 * w, w, g.count).offsets(position * 2 * w + w, g.im, 0).accumulate(), x, &self.params, logits_buf);
+            b.add_row_vector(logits_buf, 1, g.count, &self.params, g.bias);
+            let mut group_logits = b.download(logits_buf);
             group_logits.truncate(g.count);
             let log_softmax = |values: &mut [f32]| {
                 let max = values.iter().fold(f32::NEG_INFINITY, |m, x| m.max(*x)) as f64;
@@ -1520,7 +1527,6 @@ impl<B: Backend> Model<B> {
                 members.iter_mut().for_each(|x| *x += group_logits[a]);
             }
         }
-        self.workspace = Some(ws);
         logits
     }
 

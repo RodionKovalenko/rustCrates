@@ -1352,3 +1352,30 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
   - Folgerung: bestes Modell bleibt bayes-triple-delta (3,000, 8.226 Tokens/s). Die Pyramide samt Korrektur bleibt
     eine Option für deutlich längere Kontexte (MQAR-Vorteil), nicht für 2048. Nächster Schritt (Absprache):
     Ausgabeschicht für die CPU-Generierung auf bayes-triple-delta testen, Vokabular bleibt 50.282 (multilingual).
+
+12m. CPU-Generierung: Schwachstellen und Cache (16.12.2026, auf Wunsch des Nutzers; Qualität muss gleich bleiben)
+  Messung (engine-genbench, bayes-triple-delta, Zufallsmodell, Vokabular 50.282, 4 Kerne), Zeit pro erzeugtem Token:
+    Kontext                          64        512       2000
+    vorher (volle Neuberechnung)     199 ms    596 ms    1.987 ms   (5,0 / 1,7 / 0,5 Tokens/s)
+  Schwachstellen:
+  1. Kein Cache: jedes Token rechnet den ganzen Kontext neu (~0,8 ms pro Kontext-Token). Hauptproblem.
+  2. Ausgabeschicht als 1-Zeilen-GEMM: matrixmultiply packt B für eine einzige Zeile, ~40 ms für 26 M
+     Multiplikationen (0,6 GFLOP/s).
+  3. Schicht-Gewichte als Blockmatrix [[Wr, Wi], [-Wi, Wr]]: jedes Gewicht wird doppelt gelesen.
+  Sampling (top-k 40 über 50.282) kostet nur ~0,15 ms.
+  Behoben (alle exakt, gleiche Logits bis auf Rundung):
+  - Ein-Zeilen-GEMM als parallele Matrix-Vektor-Multiplikation (cpu.rs gemv): Kopf ~40 -> ~4,6 ms.
+  - Cache (model/decode.rs): decode_prefill rechnet den Prompt einmal und behält pro Schicht die rotierten
+    Schlüssel und Werte der letzten window + 1 Positionen (Attention), die letzten 449 Zeilen [v | g] (Wavelet)
+    und den Zustand S pro Kopf (Bayes, mit oder ohne Delta-Regel); decode_step rechnet dann nur eine Zeile.
+    Ab seq_len wird der Cache aus den letzten 3/4 seq_len Token neu aufgebaut.
+  - Schicht-Gewichte direkt aus Re/Im gelesen (complex_gemv, Zeilenblöcke pro Thread): 28 -> 15 ms pro Token.
+  - engine-generate nutzt den Cache automatisch auf der CPU (nicht für Pyramide, Hedgehog, QK-Norm, Wertphase).
+  Ergebnis pro Token:              64        512       2000
+    mit Cache                      13,6 ms   15,6 ms   16,5 ms    (73 / 64 / 61 Tokens/s, 120x bei 2000)
+    Prompt einmalig (prefill)      168 ms    638 ms    2.301 ms
+  Tests: cached_decoding_matches_the_full_forward_pass (7 Architekturen inkl. Torus2, Logits gleich),
+  cached_generation_matches_uncached_greedy_generation, single_row_gemm_matches_matrixmultiply.
+  Verbleibend pro Token: Schichten ~11 ms (Gewichte 4 Byte, speichergebunden), Kopf ~4,6 ms (103 MB Einbettung).
+  Weitere Schritte nur mit kleiner Abweichung: Gewichte als f16/bf16 (halbe Bandbreite) oder int8 (Viertel);
+  ob der Validierungs-Loss gleich bleibt, muss am trainierten Modell gemessen werden.

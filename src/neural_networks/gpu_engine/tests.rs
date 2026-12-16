@@ -1482,3 +1482,54 @@ fn pyramid_detail_correction_is_exact_on_pairs_and_has_exact_gradients() {
     assert!(check_entries(&corr, &entries, 1e-2) >= 16);
     check_architecture(EngineConfig { pyramid_refine: 3, pyramid_detail_heads: 1, pyramid_gate: true, ..corr });
 }
+
+/// Cached decoding (prefill + one row per token) gives the logits of the full forward pass on the same context, for
+/// every architecture it supports: attention band (window 6 < context), wavelet mixer, Bayes recurrence with and
+/// without the delta rule, factorized and torus heads.
+#[test]
+fn cached_decoding_matches_the_full_forward_pass() {
+    for arch in ["herm-wo-all", "herm-wo-all-wav-hybrid", "herm-wo-wav-parallel", "bayes-hybrid", "bayes-triple", "bayes-triple-delta", "bayes-triple-torus2"] {
+        let base = EngineConfig::preset(arch).unwrap();
+        let config = EngineConfig { layers: if base.bayes_layers == crate::neural_networks::gpu_engine::model::BayesLayers::Triple { 6 } else { 4 }, vocab_size: 300, width: 64, heads: 4, ffn_hidden: 96, window: 6, seq_len: 24, torus_frequent: base.torus_frequent.min(64), ..base };
+        assert!(config.decode_unsupported().is_none(), "{arch}");
+        let mut model = Model::new(CpuBackend, config.clone(), 3);
+        let ids = windows(&config, 1, 7);
+        let (mut cache, mut logits) = model.decode_prefill(&ids[..5]);
+        for n in 5..=config.seq_len {
+            let full = model.next_token_logits(&ids[..n]);
+            let scale = full.iter().fold(0f32, |m, v| m.max(v.abs())).max(1.0);
+            let worst = full.iter().zip(&logits).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(worst < 2e-4 * scale, "{arch}: context {n}, largest difference {worst} (scale {scale})");
+            if n < config.seq_len {
+                logits = model.decode_step(&mut cache, ids[n]);
+            }
+        }
+        // Prefill of a longer prompt = the same cache as stepping through it.
+        let (_, direct) = model.decode_prefill(&ids[..config.seq_len]);
+        let worst = direct.iter().zip(&logits).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(worst < 2e-4 * direct.iter().fold(0f32, |m, v| m.max(v.abs())).max(1.0), "{arch}: prefill vs steps {worst}");
+    }
+}
+
+/// Greedy generation with the cached decoding gives the tokens of the uncached path (full forward pass per token),
+/// also past seq_len (the cache is rebuilt there, the uncached path keeps the last seq_len tokens; both agree while
+/// the rebuilt context is the same, so only the part up to seq_len is compared token by token).
+#[test]
+fn cached_generation_matches_uncached_greedy_generation() {
+    use super::generate::{apply_repetition_penalty, generate, sample, SamplingSettings};
+    let base = EngineConfig::preset("bayes-triple-delta").unwrap();
+    let config = EngineConfig { layers: 3, vocab_size: 300, width: 64, heads: 4, ffn_hidden: 96, window: 6, seq_len: 24, ..base };
+    let mut model = Model::new(CpuBackend, config.clone(), 5);
+    let settings = SamplingSettings { temperature: 0.0, repetition_penalty: 1.3, ..SamplingSettings::default() };
+    let prompt = [4u32, 17, 99, 250, 3];
+    let cached = generate(&mut model, &prompt, 30, None, &settings, |_| {});
+    assert_eq!(cached.len(), 30, "runs past seq_len without stopping");
+    let mut ids = prompt.to_vec();
+    let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(0);
+    while ids.len() < config.seq_len {
+        let mut logits = model.next_token_logits(&ids);
+        apply_repetition_penalty(&mut logits, &ids, settings.repetition_penalty);
+        ids.push(sample(&logits, &settings, &mut rng));
+    }
+    assert_eq!(cached[..config.seq_len - prompt.len()], ids[prompt.len()..]);
+}

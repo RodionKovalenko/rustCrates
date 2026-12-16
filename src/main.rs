@@ -432,6 +432,20 @@ fn engine_genbench_command(args: &[String]) -> Result<(), Box<dyn std::error::Er
         }
         let sampling = started.elapsed().as_secs_f64() / reps as f64;
         println!("  context {n:>5}: forward + head {:>8.1} ms, sampling (top-k {}) {:>6.2} ms -> {:.2} tokens/s", forward * 1e3, settings.top_k, sampling * 1e3, 1.0 / (forward + sampling));
+        if model.config.decode_unsupported().is_none() && n < model.config.seq_len {
+            // Cached decoding: prefill the context once, then one row per token.
+            let started = std::time::Instant::now();
+            let (mut cache, _) = model.decode_prefill(&ids[..n]);
+            let prefill = started.elapsed().as_secs_f64();
+            let steps = 20.min(model.config.seq_len - n);
+            let started = std::time::Instant::now();
+            for i in 0..steps {
+                let logits = model.decode_step(&mut cache, ids[(n + i) % ids.len()]);
+                std::hint::black_box(sample(&logits, &settings, &mut rng));
+            }
+            let step = started.elapsed().as_secs_f64() / steps as f64;
+            println!("                  cached: prefill {:>8.1} ms, then {:>6.1} ms per token -> {:.1} tokens/s", prefill * 1e3, step * 1e3, 1.0 / step);
+        }
     }
     Ok(())
 }
@@ -505,7 +519,7 @@ fn engine_generate_command(args: &[String]) -> Result<(), Box<dyn std::error::Er
     println!("model: step {}, best validation loss {:?}; temperature {}, top-k {}, penalty {}, seed {}", state.step, state.best_val_loss, settings.temperature, settings.top_k, settings.repetition_penalty, settings.seed);
     let eos = token_id("<eos>");
 
-    fn run<B: Backend>(backend: B, config: neural_networks::neural_networks::gpu_engine::model::EngineConfig, params: &[f32], prompt: &[u32], text: &str, max_tokens: usize, eos: Option<u32>, settings: &SamplingSettings) {
+    fn run<B: Backend + 'static>(backend: B, config: neural_networks::neural_networks::gpu_engine::model::EngineConfig, params: &[f32], prompt: &[u32], text: &str, max_tokens: usize, eos: Option<u32>, settings: &SamplingSettings) {
         let mut model = Model::from_parameters(backend, config, params);
         let started = std::time::Instant::now();
         let mut generated: Vec<u32> = Vec::new();

@@ -1,9 +1,10 @@
-//! Text generation with a trained engine model: next-token logits from `Model::next_token_logits`, then greedy
+//! Text generation with a trained engine model: next-token logits from `Model::next_token_logits` (or, on the CPU
+//! for the architectures it supports, from the cached decoding of model/decode.rs: one row per token), then greedy
 //! decoding (temperature 0) or sampling with temperature and top-k.
 
 use rand::{rngs::StdRng, Rng, RngExt, SeedableRng};
 
-use super::{backend::Backend, model::Model};
+use super::{backend::Backend, cpu::CpuBackend, model::Model};
 
 #[derive(Clone, Debug)]
 pub struct SamplingSettings {
@@ -66,8 +67,13 @@ pub fn sample(logits: &[f32], settings: &SamplingSettings, rng: &mut impl Rng) -
 }
 
 /// Continues `prompt` by up to `max_new_tokens` tokens (stops early at `eos`); `on_token` sees every new token.
-pub fn generate<B: Backend>(model: &mut Model<B>, prompt: &[u32], max_new_tokens: usize, eos: Option<u32>, settings: &SamplingSettings, mut on_token: impl FnMut(u32)) -> Vec<u32> {
+pub fn generate<B: Backend + 'static>(model: &mut Model<B>, prompt: &[u32], max_new_tokens: usize, eos: Option<u32>, settings: &SamplingSettings, mut on_token: impl FnMut(u32)) -> Vec<u32> {
     assert!(!prompt.is_empty(), "the prompt must contain at least one token");
+    if let Some(cpu) = (model as &mut dyn std::any::Any).downcast_mut::<Model<CpuBackend>>() {
+        if cpu.config.decode_unsupported().is_none() {
+            return generate_cached(cpu, prompt, max_new_tokens, eos, settings, on_token);
+        }
+    }
     let mut rng = StdRng::seed_from_u64(settings.seed);
     let mut ids = prompt.to_vec();
     for _ in 0..max_new_tokens {
@@ -80,6 +86,31 @@ pub fn generate<B: Backend>(model: &mut Model<B>, prompt: &[u32], max_new_tokens
         }
         ids.push(next);
         on_token(next);
+    }
+    ids[prompt.len()..].to_vec()
+}
+
+/// `generate` with the cached decoding: the prompt (its last seq_len tokens) in one forward pass, then one row per
+/// token. When the context reaches seq_len, the cache is rebuilt from the last 3/4 seq_len tokens (the uncached path
+/// slides the window by one token instead; both see at most seq_len tokens).
+pub fn generate_cached(model: &mut Model<CpuBackend>, prompt: &[u32], max_new_tokens: usize, eos: Option<u32>, settings: &SamplingSettings, mut on_token: impl FnMut(u32)) -> Vec<u32> {
+    let mut rng = StdRng::seed_from_u64(settings.seed);
+    let t = model.config.seq_len;
+    let mut ids = prompt.to_vec();
+    let (mut cache, mut logits) = model.decode_prefill(&ids[ids.len().saturating_sub(t)..]);
+    for _ in 0..max_new_tokens {
+        apply_repetition_penalty(&mut logits, &ids[ids.len().saturating_sub(t)..], settings.repetition_penalty);
+        let next = sample(&logits, settings, &mut rng);
+        if Some(next) == eos {
+            break;
+        }
+        ids.push(next);
+        on_token(next);
+        if cache.position == t {
+            (cache, logits) = model.decode_prefill(&ids[ids.len() - (3 * t / 4).max(1)..]);
+        } else {
+            logits = model.decode_step(&mut cache, next);
+        }
     }
     ids[prompt.len()..].to_vec()
 }

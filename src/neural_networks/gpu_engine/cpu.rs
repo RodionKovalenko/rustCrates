@@ -16,7 +16,7 @@ fn gate_value(gates: Option<(&Vec<f32>, usize)>, r: usize, s: usize) -> f32 {
 
 /// `y_s[r, j] = sum_k c[s, k, j] v[r - k 2^s, j]` (within the sequence; t = r % seq_len) for all channels j.
 #[allow(clippy::too_many_arguments)]
-fn scale_sum(v: &[f32], ld: usize, re_off: usize, im_off: usize, w: usize, params: &[f32], taps_re: usize, taps_im: usize, taps: usize, r: usize, t: usize, s: usize) -> Vec<(f32, f32)> {
+pub(crate) fn scale_sum(v: &[f32], ld: usize, re_off: usize, im_off: usize, w: usize, params: &[f32], taps_re: usize, taps_im: usize, taps: usize, r: usize, t: usize, s: usize) -> Vec<(f32, f32)> {
     let mut y = vec![(0.0f32, 0.0f32); w];
     for k in 0..taps {
         let lag = k << s;
@@ -36,7 +36,7 @@ fn scale_sum(v: &[f32], ld: usize, re_off: usize, im_off: usize, w: usize, param
 }
 
 /// Decay λ_m = sigmoid(a) e^{ib} of the features of head h (Bayes recurrence).
-fn bayes_decay(params: &[f32], decay_off: usize, w: usize, h: usize, hd: usize) -> Vec<(f32, f32)> {
+pub(crate) fn bayes_decay(params: &[f32], decay_off: usize, w: usize, h: usize, hd: usize) -> Vec<(f32, f32)> {
     (0..hd)
         .map(|m| {
             let c = h * hd + m;
@@ -48,14 +48,14 @@ fn bayes_decay(params: &[f32], decay_off: usize, w: usize, h: usize, hd: usize) 
 }
 
 /// Features φq = e^{iθq}, φk = e^{iθk} of head h at row r (θq at column h hd + m, θk at w + h hd + m).
-fn bayes_features(theta: &[f32], r: usize, ld: usize, w: usize, h: usize, hd: usize) -> (Vec<(f32, f32)>, Vec<(f32, f32)>) {
+pub(crate) fn bayes_features(theta: &[f32], r: usize, ld: usize, w: usize, h: usize, hd: usize) -> (Vec<(f32, f32)>, Vec<(f32, f32)>) {
     let f = |off: usize| (0..hd).map(|m| { let t = theta[r * ld + off + h * hd + m]; (t.cos(), t.sin()) }).collect();
     (f(0), f(w))
 }
 
 /// One step S[m, j] = λ_m S[m, j] + φk[m] v[j] of head h at row r.
 #[allow(clippy::too_many_arguments)]
-fn bayes_step(st: &mut [(f32, f32)], lam: &[(f32, f32)], fk: &[(f32, f32)], v: &[f32], r: usize, ld: usize, w: usize, h: usize, hd: usize) {
+pub(crate) fn bayes_step(st: &mut [(f32, f32)], lam: &[(f32, f32)], fk: &[(f32, f32)], v: &[f32], r: usize, ld: usize, w: usize, h: usize, hd: usize) {
     for m in 0..hd {
         let ((lr, li), (kr, ki)) = (lam[m], fk[m]);
         for j in 0..hd {
@@ -69,7 +69,7 @@ fn bayes_step(st: &mut [(f32, f32)], lam: &[(f32, f32)], fk: &[(f32, f32)], v: &
 /// One delta-rule step of head h at row r: S' = λ S, u = κ^H S', S = S' + β κ (v − u)^T with κ = φk / sqrt(hd) and
 /// β = sigmoid(θ[r, 3w + h hd]).
 #[allow(clippy::too_many_arguments)]
-fn delta_step(st: &mut [(f32, f32)], lam: &[(f32, f32)], theta: &[f32], v: &[f32], r: usize, ld: usize, w: usize, h: usize, hd: usize) {
+pub(crate) fn delta_step(st: &mut [(f32, f32)], lam: &[(f32, f32)], theta: &[f32], v: &[f32], r: usize, ld: usize, w: usize, h: usize, hd: usize) {
     let norm = 1.0 / (hd as f32).sqrt();
     let (_, fk) = bayes_features(theta, r, ld, w, h, hd);
     let beta = sigmoid(theta[r * ld + 3 * w + h * hd]);
