@@ -1416,3 +1416,14 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
     bayes-triple-pyramid512  15,6 ms (64 Tok/s)    18,0 ms (56 Tok/s)    (ohne Cache 453 / 1970 ms)
     bayes-triple             17,0 ms (59 Tok/s)    15,6 ms (64 Tok/s)
     Die Pyramide kostet pro Token also kaum mehr als das 512er-Fenster allein.
+  Nachtrag (16.12.2026): Wie viel kostet der Ausgabekopf bei der Generierung? (vor Plan Punkt 2)
+    Zufallsmodell, Kontext 512, Cache-Weg, ms pro Token:
+    Modell                               f32     int8
+    bayes-triple (voller Softmax-Kopf)   17,5    14,1
+    bayes-triple, Vokabular 2048         13,0    10,0    (~ nur die Layers)
+    bayes-triple-torus2                  24,6    24,4    (Torus-Kopf ohne eigenen Cache-/int8-Weg)
+  - Der volle Kopf über 50.282 Token kostet ~4-4,5 ms = ~25-30 % pro Token; ~70 % liegen in den 12 Layers.
+    Ein kleinerer Kopf kann die Generierung also höchstens um ~30 % beschleunigen.
+  - Torus2 ist hier sogar langsamer, weil sein Kopf noch über den allgemeinen Weg (f32, alle Klassen) läuft.
+  - Die alten CPU-Kurzläufe (Breite 128, 6 Layers, 800 Schritte) sahen Torus2 klar vorn (4,573 gegen 4,989 mit
+    Softmax), auf der GPU nach 5.400 Schritten aber hinten (3,036 gegen 3,017): kurze Läufe bevorzugen kleine Köpfe.
