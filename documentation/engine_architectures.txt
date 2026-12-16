@@ -1379,3 +1379,26 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
   Verbleibend pro Token: Schichten ~11 ms (Gewichte 4 Byte, speichergebunden), Kopf ~4,6 ms (103 MB Einbettung).
   Weitere Schritte nur mit kleiner Abweichung: Gewichte als f16/bf16 (halbe Bandbreite) oder int8 (Viertel);
   ob der Validierungs-Loss gleich bleibt, muss am trainierten Modell gemessen werden.
+  Nachtrag (16.12.2026): f16- und int8-Gewichte für die Generierung (auf Wunsch des Nutzers).
+  - DecodePrecision F32 | F16 | Int8 (set_decode_precision, engine-generate --precision, engine-genbench PREC=):
+    Kopie jeder komplexen Schicht-Gewichtsmatrix (f16: IEEE half; int8: ein f32-Faktor je 64 Einträge einer
+    Zeile), bei f16/int8 auch des gebundenen Kopfes. Normen, Biases, Wavelet-Taps und Bayes-Abklingraten bleiben
+    f32. decode_prefill baut die Kopie neu, wenn sich die Parameter geändert haben (Stichprobe der Parameter).
+  - Kernel: Zeilen-AXPY mit AVX2 + FMA + F16C (Laufzeit-Erkennung, sonst normale Schleife), 4 Zeilen pro Durchgang;
+    kleine Matrizen auf einem Thread (der Thread-Pool kostete hier ~0,1 ms pro Aufruf).
+  Qualität (trainiertes bayes-triple-delta, Schritt 6037; lokale Wikipedia-Validierung, Teil 19; jedes Token durch
+  decode_step; engine-decode-eval):
+    Gewichte   Loss (8 x 512 Token)   gleiches Top-1-Token wie f32
+    f32        3,3670                 100 %
+    f16        3,3670                 99,95 %
+    int8       3,3668                 98,97 %
+    (4 x 512: 3,4137 / 3,4137 / 3,4136.) Kein messbarer Qualitätsverlust; der Loss liegt über 3,000, weil hier
+    ein anderer Wikipedia-Teil und nur 512 Token Kontext ab Position 0 verwendet werden.
+    Greedy-Text identisch, z. B. "Berlin ist die Hauptstadt" -> "... Die Stadt ist eine der größten Städte des
+    Landes, ..." mit f32 und int8.
+  Tempo (Zufallsmodell, Kontext 512, gleiche Messzeit; diese VM schwankt um bis zu 50 % zwischen Läufen):
+    vorher (e8e1764) 16,8-19,8 ms | f32 17,3-18,4 ms | f16 16,0-17,0 ms | int8 13,2-16,3 ms pro Token.
+  - Gewinn hier nur ~10-25 % mit int8: auf dieser VM begrenzt nicht die Gewichtsmenge, sondern der Speicherzugriff
+    pro Thread und der Thread-Pool. Auf einem Rechner mit schnellerem Speicher und echten Kernen sollte int8 mehr
+    bringen (nicht gemessen).
+  Tests: quantized_decoding_stays_close_to_f32, simd_rows_match_the_plain_loop; alle 38 Engine-Tests bestehen.

@@ -5983,6 +5983,7 @@ dependencies = [
  "faer",
  "flate2",
  "futures",
+ "half",
  "hf-hub",
  "hyper",
  "image 0.25.10",

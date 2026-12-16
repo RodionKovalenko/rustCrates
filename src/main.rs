@@ -109,6 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("engine-bench") => engine_bench_command(&args)?,
         Some("engine-recall") => engine_recall_command(&args)?,
         Some("engine-genbench") => engine_genbench_command(&args)?,
+        Some("engine-decode-eval") => engine_decode_eval_command(&args)?,
         Some("engine-gpu-check") => engine_gpu_check_command(&args)?,
         Some("engine-generate") => engine_generate_command(&args)?,
         Some("engine-finetune") => engine_finetune_command(&args)?,
@@ -397,7 +398,8 @@ fn engine_bench_command(args: &[String]) -> Result<(), Box<dyn std::error::Error
 }
 
 /// engine-genbench [arch] [contexts...]: CPU time of one generated token (`next_token_logits` plus sampling) of a
-/// random model of the architecture (default bayes-triple-delta, seq_len 2048) at the given context lengths.
+/// random model of the architecture (default bayes-triple-delta, seq_len 2048) at the given context lengths, and of
+/// the cached decoding (PREC = f32 | f16 | int8: precision of its weights).
 fn engine_genbench_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use neural_networks::neural_networks::gpu_engine::{
         cpu::CpuBackend,
@@ -414,6 +416,10 @@ fn engine_genbench_command(args: &[String]) -> Result<(), Box<dyn std::error::Er
     println!("{arch}: vocab {}, seq_len {}, {} threads", config.vocab_size, config.seq_len, rayon::current_num_threads());
     let vocab = config.vocab_size;
     let mut model = Model::new(CpuBackend, config, 1);
+    if let Ok(precision) = std::env::var("PREC") {
+        model.set_decode_precision(precision.parse::<neural_networks::neural_networks::gpu_engine::model::decode::DecodePrecision>()?);
+        println!("cached decoding with {:?} weights", model.decode_precision());
+    }
     let ids: Vec<u32> = (0..*contexts.iter().max().unwrap_or(&1)).map(|i| ((i as u64 * 2654435761) % vocab as u64) as u32).collect();
     let settings = SamplingSettings::default();
     let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(1);
@@ -450,6 +456,56 @@ fn engine_genbench_command(args: &[String]) -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
+/// engine-decode-eval <checkpoint prefix> <val shard> [windows] [length] [precisions...]: mean cross-entropy of a
+/// trained model with the cached CPU decoding (every token through decode_step) per weight precision (f32, f16,
+/// int8), how often the most likely token agrees with f32, and the time per token.
+fn engine_decode_eval_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use neural_networks::neural_networks::gpu_engine::{
+        cpu::CpuBackend,
+        model::{decode::DecodePrecision, Model},
+        train::{load_checkpoint, read_shard},
+    };
+    let usage = "engine-decode-eval <checkpoint prefix> <val shard> [windows] [length] [precisions...]";
+    let prefix = args.get(2).ok_or(usage)?;
+    let shard = args.get(3).ok_or(usage)?;
+    let windows: usize = args.get(4).map(|v| v.parse()).transpose()?.unwrap_or(4);
+    let length: usize = args.get(5).map(|v| v.parse()).transpose()?.unwrap_or(512);
+    let precisions: Vec<DecodePrecision> = if args.len() > 6 { args[6..].iter().map(|p| p.parse()).collect::<Result<_, _>>()? } else { vec![DecodePrecision::F32, DecodePrecision::F16, DecodePrecision::Int8] };
+    let (config, params, _, state) = load_checkpoint(std::path::Path::new(prefix))?;
+    let val = read_shard(std::path::Path::new(shard))?;
+    let length = length.min(config.seq_len);
+    println!("model: step {}, best validation loss {:?}; {windows} windows x {length} tokens", state.step, state.best_val_loss);
+    let mut model = Model::from_parameters(CpuBackend, config, &params);
+    let stride = (val.len() - length - 1) / windows.max(1);
+    let mut reference: Vec<usize> = Vec::new();
+    for precision in precisions {
+        model.set_decode_precision(precision);
+        let (mut loss, mut count, mut agree, mut argmaxes) = (0.0f64, 0usize, 0usize, Vec::new());
+        let started = std::time::Instant::now();
+        for wnd in 0..windows {
+            let ids: Vec<u32> = val[wnd * stride..wnd * stride + length + 1].iter().map(|&t| t as u32).collect();
+            let (mut cache, mut logits) = model.decode_prefill(&ids[..1]);
+            for t in 1..=length {
+                let max = logits.iter().fold(f32::NEG_INFINITY, |m, v| m.max(*v)) as f64;
+                let log_sum = logits.iter().map(|v| (*v as f64 - max).exp()).sum::<f64>().ln() + max;
+                loss += log_sum - logits[ids[t] as usize] as f64;
+                count += 1;
+                argmaxes.push(logits.iter().enumerate().fold(0, |best, (i, v)| if *v > logits[best] { i } else { best }));
+                if t < length {
+                    logits = model.decode_step(&mut cache, ids[t]);
+                }
+            }
+        }
+        let seconds = started.elapsed().as_secs_f64();
+        if reference.is_empty() {
+            reference = argmaxes.clone();
+        }
+        agree += argmaxes.iter().zip(&reference).filter(|(a, b)| a == b).count();
+        println!("  {precision:?}: loss {:.4} over {count} tokens, top-1 equal to the first precision {:.2} %, {:.1} ms per token", loss / count as f64, 100.0 * agree as f64 / count as f64, 1e3 * seconds / count as f64);
+    }
+    Ok(())
+}
+
 /// engine-recall <arch> [steps] [seq_len] [window] [pairs] [blocks] [seed]: MQAR recall of a small model of the architecture.
 fn engine_recall_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use neural_networks::neural_networks::gpu_engine::{backend::Backend, recall::{recall_config, train_recall, RecallSettings, BUCKETS, VALUES}};
@@ -480,7 +536,7 @@ fn engine_recall_command(args: &[String]) -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
-/// engine-generate [--tokens N] [--temperature T] [--top-k K] [--penalty P] [--seed S] [--cpu] <text>
+/// engine-generate [--tokens N] [--temperature T] [--top-k K] [--penalty P] [--seed S] [--cpu] [--precision f32|f16|int8] <text>
 /// Continues a text with the engine model; the tokens are printed as they are generated. Temperature 0 = greedy.
 fn engine_generate_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use neural_networks::neural_networks::{
@@ -494,6 +550,7 @@ fn engine_generate_command(args: &[String]) -> Result<(), Box<dyn std::error::Er
     };
     let mut settings = SamplingSettings { seed: default_seed(), ..SamplingSettings::default() };
     let (mut max_tokens, mut cpu, mut words) = (100usize, false, Vec::new());
+    let mut precision = neural_networks::neural_networks::gpu_engine::model::decode::DecodePrecision::F32;
     let mut rest = args.iter().skip(2);
     while let Some(arg) = rest.next() {
         let mut value = |name: &str| rest.next().ok_or_else(|| format!("{name} needs a value"));
@@ -504,6 +561,7 @@ fn engine_generate_command(args: &[String]) -> Result<(), Box<dyn std::error::Er
             "--penalty" => settings.repetition_penalty = value("--penalty")?.parse()?,
             "--seed" => settings.seed = value("--seed")?.parse()?,
             "--cpu" => cpu = true,
+            "--precision" => precision = value("--precision")?.parse()?,
             _ => words.push(arg.clone()),
         }
     }
@@ -519,8 +577,14 @@ fn engine_generate_command(args: &[String]) -> Result<(), Box<dyn std::error::Er
     println!("model: step {}, best validation loss {:?}; temperature {}, top-k {}, penalty {}, seed {}", state.step, state.best_val_loss, settings.temperature, settings.top_k, settings.repetition_penalty, settings.seed);
     let eos = token_id("<eos>");
 
-    fn run<B: Backend + 'static>(backend: B, config: neural_networks::neural_networks::gpu_engine::model::EngineConfig, params: &[f32], prompt: &[u32], text: &str, max_tokens: usize, eos: Option<u32>, settings: &SamplingSettings) {
+    fn run<B: Backend + 'static>(backend: B, config: neural_networks::neural_networks::gpu_engine::model::EngineConfig, params: &[f32], prompt: &[u32], text: &str, max_tokens: usize, eos: Option<u32>, settings: &SamplingSettings, precision: neural_networks::neural_networks::gpu_engine::model::decode::DecodePrecision) {
         let mut model = Model::from_parameters(backend, config, params);
+        if let Some(cpu_model) = (&mut model as &mut dyn std::any::Any).downcast_mut::<Model<neural_networks::neural_networks::gpu_engine::cpu::CpuBackend>>() {
+            if cpu_model.config.decode_unsupported().is_none() {
+                cpu_model.set_decode_precision(precision);
+                println!("cached CPU decoding, {precision:?} weights");
+            }
+        }
         let started = std::time::Instant::now();
         let mut generated: Vec<u32> = Vec::new();
         let mut printed = 0;
@@ -550,12 +614,12 @@ fn engine_generate_command(args: &[String]) -> Result<(), Box<dyn std::error::Er
         use neural_networks::neural_networks::gpu_engine::cuda::{CudaBackend, Precision};
         let backend = CudaBackend::new(0, Precision::F32)?;
         println!("GPU: {}", backend.device_name());
-        run(backend, config, &params, &prompt, &text, max_tokens, eos, &settings);
+        run(backend, config, &params, &prompt, &text, max_tokens, eos, &settings, precision);
         return Ok(());
     }
     let _ = cpu;
     println!("CPU (f32)");
-    run(neural_networks::neural_networks::gpu_engine::cpu::CpuBackend, config, &params, &prompt, &text, max_tokens, eos, &settings);
+    run(neural_networks::neural_networks::gpu_engine::cpu::CpuBackend, config, &params, &prompt, &text, max_tokens, eos, &settings, precision);
     Ok(())
 }
 

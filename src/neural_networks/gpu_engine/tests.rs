@@ -1533,3 +1533,37 @@ fn cached_generation_matches_uncached_greedy_generation() {
     }
     assert_eq!(cached[..config.seq_len - prompt.len()], ids[prompt.len()..]);
 }
+
+/// Cached decoding with f16 and int8 weights stays close to f32 (f32 weights of the decoding = the full forward pass).
+#[test]
+fn quantized_decoding_stays_close_to_f32() {
+    use super::model::decode::DecodePrecision;
+    let base = EngineConfig::preset("bayes-triple-delta").unwrap();
+    let config = EngineConfig { layers: 3, vocab_size: 300, width: 64, heads: 4, ffn_hidden: 96, window: 6, seq_len: 24, ..base };
+    let mut model = Model::new(CpuBackend, config.clone(), 9);
+    let ids = windows(&config, 1, 3);
+    let run = |model: &mut Model<CpuBackend>, precision: DecodePrecision| {
+        model.set_decode_precision(precision);
+        let (mut cache, first) = model.decode_prefill(&ids[..4]);
+        let mut all = vec![first];
+        for &id in &ids[4..20] {
+            all.push(model.decode_step(&mut cache, id));
+        }
+        all
+    };
+    let exact = run(&mut model, DecodePrecision::F32);
+    for (n, logits) in exact.iter().enumerate() {
+        let full = model.next_token_logits(&ids[..4 + n]);
+        let worst = full.iter().zip(logits).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(worst < 2e-4 * full.iter().fold(1f32, |m, v| m.max(v.abs())), "f32 decoding, context {}: {worst}", 4 + n);
+    }
+    for (precision, tolerance) in [(DecodePrecision::F16, 5e-3), (DecodePrecision::Int8, 5e-2)] {
+        let got = run(&mut model, precision);
+        assert_eq!(model.decode_precision(), precision);
+        for (a, b) in exact.iter().zip(&got) {
+            let scale = a.iter().fold(1f32, |m, v| m.max(v.abs()));
+            let worst = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+            assert!(worst < tolerance * scale, "{precision:?}: largest logit difference {worst} (scale {scale})");
+        }
+    }
+}

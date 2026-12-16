@@ -1135,6 +1135,8 @@ pub struct Model<B: Backend> {
     /// Keep no FFN hidden activations per layer: one shared buffer, recomputed in the backward pass (one more
     /// GEMM per layer, about 6 hf floats less per token and layer). For long sequences (see train.rs).
     pub recompute_ffn: bool,
+    /// Weights of the cached decoding in f16 or int8 (model/decode.rs, `set_decode_precision`); None: f32 params.
+    decode_weights: Option<Box<decode::QuantizedWeights>>,
 }
 
 impl<B: Backend> Model<B> {
@@ -1167,7 +1169,7 @@ impl<B: Backend> Model<B> {
             .collect();
         let largest = layout.layers.iter().flat_map(Self::block_weights).map(|c| 4 * c.k * c.n).max().unwrap_or(1);
         let block_grad = backend.zeros(largest);
-        let mut model = Self { config, layout, backend, params, grads, blocks, block_grad, workspace: None, real_ws: None, distill: false, recompute_ffn: false };
+        let mut model = Self { config, layout, backend, params, grads, blocks, block_grad, workspace: None, real_ws: None, distill: false, recompute_ffn: false, decode_weights: None };
         model.refresh_blocks();
         model
     }
