@@ -1402,3 +1402,17 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
     pro Thread und der Thread-Pool. Auf einem Rechner mit schnellerem Speicher und echten Kernen sollte int8 mehr
     bringen (nicht gemessen).
   Tests: quantized_decoding_stays_close_to_f32, simd_rows_match_the_plain_loop; alle 38 Engine-Tests bestehen.
+  Nachtrag (16.12.2026): Cache-Weg auch für Pyramiden-Attention (Plan Punkt 1).
+  - Pro Pyramiden-Layer hält der Cache alle bisherigen Positionen (rotierte Schlüssel, qkv-Zeile, Level-0-Werte)
+    und die Schlüssel-/Wert-Pyramide, angelegt für das volle seq_len wie eine Sequenz des Forward-Passes. Jeder
+    neue Token baut genau die Blöcke, die an ihm enden (Level l, wenn (t+1) durch 2^l teilbar ist), danach eine
+    Abfrage für die eine Zeile. Dafür wurden pyramid_build_block und pyramid_query aus cpu.rs herausgelöst
+    (Forward-Pass rechnet unverändert, alle Engine-Tests bestehen).
+  - Speicher: ~14 x 2048 x 256 x 4 Byte ~ 15 MB pro Attention-Layer bei seq_len 2048.
+  - Test cached_decoding_matches_the_full_forward_pass jetzt auch für bayes-triple-pyramid512, -pyramid-delta,
+    -pyramid512-delta-corr, -refine, -detail, -gate (Fenster 4, 2 Blöcke pro Level, Gate/Korrektur ungleich 0).
+  Tempo (Zufallsmodell, seq_len 2048, 4 Threads):
+    Modell                   Kontext 512           Kontext 2000
+    bayes-triple-pyramid512  15,6 ms (64 Tok/s)    18,0 ms (56 Tok/s)    (ohne Cache 453 / 1970 ms)
+    bayes-triple             17,0 ms (59 Tok/s)    15,6 ms (64 Tok/s)
+    Die Pyramide kostet pro Token also kaum mehr als das 512er-Fenster allein.

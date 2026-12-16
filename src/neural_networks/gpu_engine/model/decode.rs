@@ -7,7 +7,7 @@
 //! the same logits as `next_token_logits` on the same context (tested), as long as the context fits in `seq_len`.
 
 use super::super::backend::Backend;
-use super::super::cpu::{bayes_decay, bayes_features, bayes_step, delta_step, scale_sum, CpuBackend};
+use super::super::cpu::{bayes_decay, bayes_features, bayes_step, delta_step, pyramid_build_block, pyramid_query, pyramid_vh, scale_sum, CpuBackend};
 use super::{ComplexWeight, EngineConfig, Model, NORM_EPSILON, WAVELET_SCALES, WAVELET_TAPS};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -33,6 +33,39 @@ struct LayerCache {
     /// Bayes state per head (hd x hd), and the decay per head.
     states: Vec<Vec<(f32, f32)>>,
     decay: Vec<Vec<(f32, f32)>>,
+    /// Pyramid attention: every position so far (laid out for the full seq_len, as one sequence of the forward pass).
+    pyramid: Option<PyramidCache>,
+}
+
+/// Rotated keys (2w), qkv rows (6w), level-0 values (2w) of all positions and the key / value pyramids (levels >= 1).
+struct PyramidCache {
+    kh: Vec<f32>,
+    qkv: Vec<f32>,
+    vh: Vec<f32>,
+    pk: Vec<f32>,
+    pv: Vec<f32>,
+}
+
+impl PyramidCache {
+    fn new(seq_len: usize, w: usize) -> Self {
+        let z = |n: usize| vec![0.0f32; seq_len * n];
+        Self { kh: z(2 * w), qkv: z(6 * w), vh: z(2 * w), pk: z(2 * w), pv: z(2 * w) }
+    }
+
+    /// Stores position t (rotated key, qkv row) and builds every pyramid block that ends at t.
+    #[allow(clippy::too_many_arguments)]
+    fn push(&mut self, t: usize, key: &[f32], qkv: &[f32], seq_len: usize, heads: usize, hd: usize, params: &[f32], gate: Option<usize>) {
+        let w = heads * hd;
+        self.kh[t * 2 * w..(t + 1) * 2 * w].copy_from_slice(key);
+        self.qkv[t * 6 * w..(t + 1) * 6 * w].copy_from_slice(qkv);
+        self.vh[t * 2 * w..(t + 1) * 2 * w].copy_from_slice(&pyramid_vh(qkv, 1, heads, hd));
+        let mut level = 1;
+        while (t + 1) % (1 << level) == 0 && seq_len >> level > 0 {
+            let b = (t + 1) / (1 << level) - 1;
+            pyramid_build_block(&self.kh, &self.qkv, &mut self.pk, &mut self.pv, seq_len, 0, heads, hd, params, gate, level, b);
+            level += 1;
+        }
+    }
 }
 
 impl EngineConfig {
@@ -42,8 +75,6 @@ impl EngineConfig {
             Some("real model")
         } else if !self.complex_values || !self.standard_residual {
             Some("needs complex values and plain residuals")
-        } else if self.pyramid_blocks > 0 {
-            Some("pyramid attention")
         } else if self.hedgehog || self.qk_norm || self.value_phase || !self.hermitian_scores {
             Some("attention variant without a cached path (hedgehog, qk norm, value phase or ComplexToLinear scores)")
         } else if self.selective_mixer {
@@ -122,7 +153,13 @@ impl Model<CpuBackend> {
         for (i, a) in ws.layers.iter().enumerate() {
             let lo = &self.layout.layers[i];
             let mut cache = LayerCache::default();
-            if lo.wqkv.is_some() {
+            if lo.pyramid_bias.is_some() {
+                let mut pc = PyramidCache::new(full, w);
+                for r in 0..n {
+                    pc.push(r, &a.kh[r * 2 * w..(r + 1) * 2 * w], &a.qkv[r * 6 * w..(r + 1) * 6 * w], full, heads, hd, &self.params, lo.pyramid_gate);
+                }
+                cache.pyramid = Some(pc);
+            } else if lo.wqkv.is_some() {
                 let first = n.saturating_sub(c.window + 1);
                 cache.keys = a.kh[first * 2 * w..n * 2 * w].to_vec();
                 for r in first..n {
@@ -202,33 +239,40 @@ impl Model<CpuBackend> {
                         }
                     }
                 }
-                lc.keys.extend_from_slice(&k);
-                lc.values.extend_from_slice(&qkv[2 * w..3 * w]);
-                lc.values.extend_from_slice(&qkv[5 * w..6 * w]);
-                keep_last(&mut lc.keys, c.window + 1, 2 * w);
-                keep_last(&mut lc.values, c.window + 1, 2 * w);
-                let (keys, values) = (last_rows(&lc.keys, c.window + 1, 2 * w), last_rows(&lc.values, c.window + 1, 2 * w));
-                let n = keys.len() / (2 * w);
                 let mut att = row(2 * w);
-                let mut scores = vec![0.0f32; n];
-                for h in 0..heads {
-                    let qh = &q[h * 2 * hd..(h + 1) * 2 * hd];
-                    for (s, score) in scores.iter_mut().enumerate() {
-                        let kh = &keys[s * 2 * w + h * 2 * hd..s * 2 * w + (h + 1) * 2 * hd];
-                        *score = scale * qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>();
-                    }
-                    let max = scores.iter().fold(f32::NEG_INFINITY, |m, v| m.max(*v));
-                    let mut sum = 0.0f32;
-                    scores.iter_mut().for_each(|v| {
-                        *v = (*v - max).exp();
-                        sum += *v;
-                    });
-                    for (s, &weight) in scores.iter().enumerate() {
-                        let pw = weight / sum;
-                        let vr = &values[s * 2 * w..(s + 1) * 2 * w];
-                        for d in 0..hd {
-                            att[h * hd + d] += pw * vr[h * hd + d];
-                            att[w + h * hd + d] += pw * vr[w + h * hd + d];
+                if let (Some(pc), Some(bias)) = (lc.pyramid.as_mut(), lo.pyramid_bias) {
+                    pc.push(t, &k, &qkv, c.seq_len, heads, hd, p, lo.pyramid_gate);
+                    let mut lse = row(heads);
+                    let ext = super::super::backend::PyramidExt { correction: lo.pyramid_corr, ..c.pyramid_ext() };
+                    pyramid_query(&pc.kh, &pc.vh, &pc.pk, &pc.pv, c.seq_len, 0, t, &q, heads, hd, c.window, c.pyramid_blocks, p, bias, scale, ext, &mut att, &mut lse);
+                } else {
+                    lc.keys.extend_from_slice(&k);
+                    lc.values.extend_from_slice(&qkv[2 * w..3 * w]);
+                    lc.values.extend_from_slice(&qkv[5 * w..6 * w]);
+                    keep_last(&mut lc.keys, c.window + 1, 2 * w);
+                    keep_last(&mut lc.values, c.window + 1, 2 * w);
+                    let (keys, values) = (last_rows(&lc.keys, c.window + 1, 2 * w), last_rows(&lc.values, c.window + 1, 2 * w));
+                    let n = keys.len() / (2 * w);
+                    let mut scores = vec![0.0f32; n];
+                    for h in 0..heads {
+                        let qh = &q[h * 2 * hd..(h + 1) * 2 * hd];
+                        for (s, score) in scores.iter_mut().enumerate() {
+                            let kh = &keys[s * 2 * w + h * 2 * hd..s * 2 * w + (h + 1) * 2 * hd];
+                            *score = scale * qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>();
+                        }
+                        let max = scores.iter().fold(f32::NEG_INFINITY, |m, v| m.max(*v));
+                        let mut sum = 0.0f32;
+                        scores.iter_mut().for_each(|v| {
+                            *v = (*v - max).exp();
+                            sum += *v;
+                        });
+                        for (s, &weight) in scores.iter().enumerate() {
+                            let pw = weight / sum;
+                            let vr = &values[s * 2 * w..(s + 1) * 2 * w];
+                            for d in 0..hd {
+                                att[h * hd + d] += pw * vr[h * hd + d];
+                                att[w + h * hd + d] += pw * vr[w + h * hd + d];
+                            }
                         }
                     }
                 }

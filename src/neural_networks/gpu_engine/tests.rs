@@ -1488,11 +1488,20 @@ fn pyramid_detail_correction_is_exact_on_pairs_and_has_exact_gradients() {
 /// without the delta rule, factorized and torus heads.
 #[test]
 fn cached_decoding_matches_the_full_forward_pass() {
-    for arch in ["herm-wo-all", "herm-wo-all-wav-hybrid", "herm-wo-wav-parallel", "bayes-hybrid", "bayes-triple", "bayes-triple-delta", "bayes-triple-torus2"] {
+    for arch in ["herm-wo-all", "herm-wo-all-wav-hybrid", "herm-wo-wav-parallel", "bayes-hybrid", "bayes-triple", "bayes-triple-delta", "bayes-triple-torus2", "bayes-triple-pyramid512", "bayes-triple-pyramid-delta", "bayes-triple-pyramid512-delta-corr", "bayes-triple-pyramid-refine", "bayes-triple-pyramid-detail", "bayes-triple-pyramid-gate"] {
         let base = EngineConfig::preset(arch).unwrap();
-        let config = EngineConfig { layers: if base.bayes_layers == crate::neural_networks::gpu_engine::model::BayesLayers::Triple { 6 } else { 4 }, vocab_size: 300, width: 64, heads: 4, ffn_hidden: 96, window: 6, seq_len: 24, torus_frequent: base.torus_frequent.min(64), ..base };
+        // Pyramid: 4 exact tokens and 2 blocks per level, so a context of 24 reaches levels 1 to 3.
+        let (window, pyramid_blocks) = if base.pyramid_blocks > 0 { (4, 2) } else { (6, 0) };
+        let config = EngineConfig { layers: if base.bayes_layers == crate::neural_networks::gpu_engine::model::BayesLayers::Triple { 6 } else { 4 }, vocab_size: 300, width: 64, heads: 4, ffn_hidden: 96, window, pyramid_blocks, pyramid_refine: base.pyramid_refine.min(2), seq_len: 24, torus_frequent: base.torus_frequent.min(64), ..base };
         assert!(config.decode_unsupported().is_none(), "{arch}");
         let mut model = Model::new(CpuBackend, config.clone(), 3);
+        // The gate and correction parameters start at 0; give them values so their paths are exercised.
+        let segments: Vec<(usize, usize)> = model.layout.segments.iter().filter(|s| s.name.contains("pyramid_gate") || s.name.contains("pyramid_corr")).map(|s| (s.offset, s.len())).collect();
+        for (offset, len) in segments {
+            for (k, v) in model.params[offset..offset + len].iter_mut().enumerate() {
+                *v = ((k * 7 + 3) % 13) as f32 / 13.0 - 0.5;
+            }
+        }
         let ids = windows(&config, 1, 7);
         let (mut cache, mut logits) = model.decode_prefill(&ids[..5]);
         for n in 5..=config.seq_len {
