@@ -108,6 +108,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("engine-pretrain") => engine_pretrain_command(&args)?,
         Some("engine-bench") => engine_bench_command(&args)?,
         Some("engine-recall") => engine_recall_command(&args)?,
+        Some("engine-genbench") => engine_genbench_command(&args)?,
         Some("engine-gpu-check") => engine_gpu_check_command(&args)?,
         Some("engine-generate") => engine_generate_command(&args)?,
         Some("engine-finetune") => engine_finetune_command(&args)?,
@@ -391,6 +392,46 @@ fn engine_bench_command(args: &[String]) -> Result<(), Box<dyn std::error::Error
         let _ = half;
         println!("Built without the feature gpu-engine: CPU (f32).");
         run(neural_networks::neural_networks::gpu_engine::cpu::CpuBackend, micro, steps);
+    }
+    Ok(())
+}
+
+/// engine-genbench [arch] [contexts...]: CPU time of one generated token (`next_token_logits` plus sampling) of a
+/// random model of the architecture (default bayes-triple-delta, seq_len 2048) at the given context lengths.
+fn engine_genbench_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use neural_networks::neural_networks::gpu_engine::{
+        cpu::CpuBackend,
+        generate::{sample, SamplingSettings},
+        model::{EngineConfig, Model},
+    };
+    let arch = args.get(2).cloned().unwrap_or_else(|| "bayes-triple-delta".into());
+    let mut config = EngineConfig::preset(&arch).ok_or_else(|| format!("unknown architecture {arch}"))?;
+    config.seq_len = std::env::var("SEQ_LEN").ok().and_then(|v| v.parse().ok()).unwrap_or(2048);
+    if let Some(vocab) = std::env::var("VOCAB").ok().and_then(|v| v.parse().ok()) {
+        config.vocab_size = vocab;
+    }
+    let contexts: Vec<usize> = if args.len() > 3 { args[3..].iter().map(|c| c.parse()).collect::<Result<_, _>>()? } else { vec![64, 512, 2048] };
+    println!("{arch}: vocab {}, seq_len {}, {} threads", config.vocab_size, config.seq_len, rayon::current_num_threads());
+    let vocab = config.vocab_size;
+    let mut model = Model::new(CpuBackend, config, 1);
+    let ids: Vec<u32> = (0..*contexts.iter().max().unwrap_or(&1)).map(|i| ((i as u64 * 2654435761) % vocab as u64) as u32).collect();
+    let settings = SamplingSettings::default();
+    let mut rng = <rand::rngs::StdRng as rand::SeedableRng>::seed_from_u64(1);
+    for &n in &contexts {
+        let _ = model.next_token_logits(&ids[..n]);
+        let reps = 3;
+        let started = std::time::Instant::now();
+        let mut logits = Vec::new();
+        for _ in 0..reps {
+            logits = model.next_token_logits(&ids[..n]);
+        }
+        let forward = started.elapsed().as_secs_f64() / reps as f64;
+        let started = std::time::Instant::now();
+        for _ in 0..reps {
+            std::hint::black_box(sample(&logits, &settings, &mut rng));
+        }
+        let sampling = started.elapsed().as_secs_f64() / reps as f64;
+        println!("  context {n:>5}: forward + head {:>8.1} ms, sampling (top-k {}) {:>6.2} ms -> {:.2} tokens/s", forward * 1e3, settings.top_k, sampling * 1e3, 1.0 / (forward + sampling));
     }
     Ok(())
 }

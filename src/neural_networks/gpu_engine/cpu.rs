@@ -356,6 +356,49 @@ fn silu_derivative(t: f32) -> f32 {
     s * (1.0 + t * (1.0 - s))
 }
 
+/// Smallest n * k for which a single-row product takes the parallel matrix-vector path.
+const GEMV_PARALLEL: usize = 1 << 16;
+
+/// c = alpha a op(B) + beta c for one row `a` (length k); `b` starts at the first element of B and `c` has n entries.
+/// With `trans_b`, column j of op(B) is the contiguous row j of B (a dot product per output); otherwise row r of B
+/// is added with weight a[r] to a block of outputs.
+fn gemv(g: &Gemm, a: &[f32], b: &[f32], c: &mut [f32]) {
+    const BLOCK: usize = 256;
+    c.par_chunks_mut(BLOCK).enumerate().for_each(|(block, out)| {
+        let j0 = block * BLOCK;
+        let mut acc = [0f32; BLOCK];
+        let acc = &mut acc[..out.len()];
+        if g.trans_b {
+            for (jj, s) in acc.iter_mut().enumerate() {
+                let row = &b[(j0 + jj) * g.ldb..(j0 + jj) * g.ldb + g.k];
+                // Eight partial sums so the compiler can vectorize without reassociating one sum.
+                let mut part = [0f32; 8];
+                let (chunks, rest) = (row.chunks_exact(8), row.len() / 8 * 8);
+                for (r, x) in chunks.zip(a.chunks_exact(8)) {
+                    for l in 0..8 {
+                        part[l] += r[l] * x[l];
+                    }
+                }
+                let mut sum: f32 = part.iter().sum();
+                for l in rest..g.k {
+                    sum += row[l] * a[l];
+                }
+                *s = sum;
+            }
+        } else {
+            for (r, &x) in a.iter().enumerate() {
+                let row = &b[r * g.ldb + j0..r * g.ldb + j0 + out.len()];
+                for (s, v) in acc.iter_mut().zip(row) {
+                    *s += x * v;
+                }
+            }
+        }
+        for (o, s) in out.iter_mut().zip(acc.iter()) {
+            *o = if g.beta == 0.0 { g.alpha * s } else { g.alpha * s + g.beta * *o };
+        }
+    });
+}
+
 impl Backend for CpuBackend {
     type Buf = Vec<f32>;
     type Ids = Vec<u32>;
@@ -406,6 +449,12 @@ impl Backend for CpuBackend {
             let b_end = bo + if g.trans_b { (g.n - 1) * g.ldb + g.k } else { (g.k - 1) * g.ldb + g.n };
             let c_end = co + (g.m - 1) * g.ldc + g.n;
             assert!(a_end <= a.len() && b_end <= b.len() && c_end <= c.len(), "gemm out of bounds: {g:?}");
+            if g.m == 1 && !g.trans_a && g.n * g.k >= GEMV_PARALLEL {
+                // One row (the head of a generated token): matrixmultiply packs B for a single row and runs at
+                // a fraction of the memory bandwidth; a parallel matrix-vector product over the columns does not.
+                gemv(g, &a[ao..ao + g.k], &b[bo..b_end], &mut c[co..co + g.n]);
+                continue;
+            }
             unsafe {
                 matrixmultiply::sgemm(
                     g.m,
@@ -1549,5 +1598,34 @@ impl Backend for CpuBackend {
             *p *= 1.0 - lr * weight_decay;
             *p -= lr * (*m / c1) / ((*v / c2).sqrt() + eps);
         });
+    }
+}
+
+#[cfg(test)]
+mod gemv_tests {
+    use super::*;
+
+    /// The single-row path (`gemv`) against matrixmultiply, with and without transposed B, offsets and beta.
+    #[test]
+    fn single_row_gemm_matches_matrixmultiply() {
+        let (k, n) = (300, 1000); // n * k above GEMV_PARALLEL; k not a multiple of 8, n not of the block
+        assert!(n * k >= GEMV_PARALLEL);
+        let value = |i: usize| ((i * 7919 % 1009) as f32 / 1009.0) - 0.5;
+        let a: Vec<f32> = (0..k + 5).map(value).collect();
+        let b: Vec<f32> = (0..n * k + 11).map(|i| value(i + 3)).collect();
+        for trans_b in [false, true] {
+            for beta in [0.0, 0.5] {
+                let g = Gemm { alpha: 1.5, beta, ..Gemm::new(1, n, k, false, trans_b).offsets(5, 11, 3) };
+                let c0: Vec<f32> = (0..n + 3).map(|i| value(i + 17)).collect();
+                let mut fast = c0.clone();
+                CpuBackend.gemm(&g, &a, &b, &mut fast);
+                let mut reference = c0.clone();
+                let (rsb, csb) = if trans_b { (1, g.ldb as isize) } else { (g.ldb as isize, 1) };
+                unsafe { matrixmultiply::sgemm(1, k, n, g.alpha, a.as_ptr().add(5), k as isize, 1, b.as_ptr().add(11), rsb, csb, beta, reference.as_mut_ptr().add(3), n as isize, 1) };
+                let worst = fast.iter().zip(&reference).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+                assert!(worst < 1e-4, "trans_b {trans_b} beta {beta}: largest difference {worst}");
+                assert_eq!(fast[..3], c0[..3], "entries before c_off must stay");
+            }
+        }
     }
 }
