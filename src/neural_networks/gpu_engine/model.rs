@@ -401,6 +401,7 @@ impl EngineConfig {
             "bayes-triple-pyramid-refine" => Some(Self { pyramid_refine: 16, ..Self::preset("bayes-triple-pyramid-delta").unwrap() }),
             "bayes-triple-pyramid-detail" => Some(Self { pyramid_detail_heads: 2, ..Self::preset("bayes-triple-pyramid-delta").unwrap() }),
             "bayes-triple-pyramid-gate" => Some(Self { pyramid_gate: true, ..Self::preset("bayes-triple-pyramid-delta").unwrap() }),
+            "bayes-triple-pyramid512-delta-corr" => Some(Self { bayes_delta: true, ..Self::preset("bayes-triple-pyramid512-corr").unwrap() }),
             "bayes-triple-pyramid512-corr" => Some(Self { pyramid_detail_correction: true, ..Self::preset("bayes-triple-pyramid512").unwrap() }),
             "bayes-triple-pyramid-corr" => Some(Self { pyramid_detail_correction: true, ..Self::preset("bayes-triple-pyramid-delta").unwrap() }),
             "bayes-triple-local" => Some(Self { window: 64, ..Self::preset("bayes-triple").unwrap() }),

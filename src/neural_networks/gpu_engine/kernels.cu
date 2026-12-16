@@ -1429,6 +1429,30 @@ __device__ void pyr_tile_load(const PyrTile& tl, const float* kh, const float* q
     __syncthreads();
 }
 
+// One part of the current chunk into buf (zero past the end of the union and, for the details, on level 0):
+// 0 keys, 1 values, 2 detail keys, 3 detail values (D = (first child - second child) / 2); then a barrier.
+__device__ void pyr_tile_load_part(const PyrTile& tl, const float* kh, const float* qkv, const float* pk, const float* pv, i64 s, i64 seq_len, i64 w, i64 h, i64 hd, float (*buf)[PT_DS], int part) {
+    const int d2 = (int)(2 * hd);
+    for (int i = threadIdx.x; i < PT_C * d2; i += PT_THREADS) {
+        const int c = i / d2, d = i % d2, l = tl.cl[c];
+        float x = 0.0f;
+        if (part < 2 && l >= 0) {
+            const i64 row = pyr_tile_row(tl, s, seq_len, c);
+            x = part == 0 ? (l == 0 ? kh : pk)[row * 2 * w + h * d2 + d] : pyr_value(qkv, pv, l, row, w, h, hd, d);
+        } else if (part >= 2 && l > 0) {
+            const i64 r1 = s * seq_len + (l == 1 ? 0 : tl.off[l - 1]) + 2 * (i64)tl.cb[c];
+            if (part == 2) {
+                const float* src = l == 1 ? kh : pk;
+                x = 0.5f * (src[r1 * 2 * w + h * d2 + d] - src[(r1 + 1) * 2 * w + h * d2 + d]);
+            } else {
+                x = 0.5f * (pyr_value(qkv, pv, l - 1, r1, w, h, hd, d) - pyr_value(qkv, pv, l - 1, r1 + 1, w, h, hd, d));
+            }
+        }
+        buf[c][d] = x;
+    }
+    __syncthreads();
+}
+
 // Sum (op 0) or maximum (op 1) over the 16 lanes of a half warp.
 __device__ __forceinline__ float pyr_half_reduce(float x, int op) {
     for (int o = 8; o > 0; o >>= 1) {
@@ -1440,7 +1464,8 @@ __device__ __forceinline__ float pyr_half_reduce(float x, int op) {
 
 // Detail correction (EngineConfig::pyramid_detail_correction): strengths alpha per level (first PT_CORRL levels,
 // higher levels share the last) and head at params[corr + (min(l, PT_CORRL) - 1) heads + h]; corr < 0: off. The
-// Haar detail D = (first half - second half) / 2 of candidate c is read from its two children (level l - 1).
+// Haar detail D = (first half - second half) / 2 of candidate c comes from its two children (level l - 1); the
+// kernels stage it chunk by chunk in the key / value buffers (pyr_tile_load_part), so the shared memory stays the same.
 #define PT_CORRL 16
 
 __device__ __forceinline__ float pyr_ln_cosh(float u) {
@@ -1452,15 +1477,6 @@ __device__ __forceinline__ float pyr_ln_cosh(float u) {
 __device__ __forceinline__ i64 pyr_child_row(const PyrTile& tl, i64 s, i64 seq_len, int c) {
     const int l = tl.cl[c];
     return s * seq_len + (l == 1 ? 0 : tl.off[l - 1]) + 2 * (i64)tl.cb[c];
-}
-
-__device__ __forceinline__ float pyr_detail_key(const float* kh, const float* pk, int l, i64 r1, i64 w, i64 h, i64 hd, int d) {
-    const float* src = l == 1 ? kh : pk;
-    return 0.5f * (src[r1 * 2 * w + h * 2 * hd + d] - src[(r1 + 1) * 2 * w + h * 2 * hd + d]);
-}
-
-__device__ __forceinline__ float pyr_detail_value(const float* qkv, const float* pv, int l, i64 r1, i64 w, i64 h, i64 hd, int d) {
-    return 0.5f * (pyr_value(qkv, pv, l - 1, r1, w, h, hd, d) - pyr_value(qkv, pv, l - 1, r1 + 1, w, h, hd, d));
 }
 
 // Adds g (key, value: false) or g (value) to child entry (level l - 1, first child row r1 + k) of head h.
@@ -1546,7 +1562,13 @@ extern "C" __global__ void __launch_bounds__(PT_THREADS) pyramid_tile_fwd(const 
     __syncthreads();
     for (int c0 = 0; c0 < tl.total; c0 += PT_C) {
         pyr_tile_chunk(tl, c0);
-        pyr_tile_load(tl, kh, qkv, pk, pv, s, seq_len, w, h, hd, ks, vs);
+        // With the correction the two buffers hold keys and detail keys for the scores, then values and detail values.
+        if (corr < 0) {
+            pyr_tile_load(tl, kh, qkv, pk, pv, s, seq_len, w, h, hd, ks, vs);
+        } else {
+            pyr_tile_load_part(tl, kh, qkv, pk, pv, s, seq_len, w, h, hd, ks, 0);
+            pyr_tile_load_part(tl, kh, qkv, pk, pv, s, seq_len, w, h, hd, vs, 2);
+        }
         const bool ok = pyr_tile_valid(tl, q, c);
         float sc = __int_as_float(0xff800000), coef = 0.0f;
         if (ok) {
@@ -1555,10 +1577,9 @@ extern "C" __global__ void __launch_bounds__(PT_THREADS) pyramid_tile_fwd(const 
             const int l = tl.cl[c];
             sc = scale * dot + (0.69314718f + a) * l + (l > 0 ? cbias : 0.0f);
             if (corr >= 0 && l > 0) {
-                // + alpha ln cosh(u) in the score, + alpha tanh(u) D_v in the value, u = scale q . D_k.
-                const i64 r1 = pyr_child_row(tl, s, seq_len, c);
+                // + alpha ln cosh(u) in the score, + alpha tanh(u) D_v in the value, u = scale q . D_k (D_k in vs).
                 float du = 0.0f;
-                for (int d = 0; d < d2; d++) du += qs[q][d] * pyr_detail_key(kh, pk, l, r1, w, h, hd, d);
+                for (int d = 0; d < d2; d++) du += qs[q][d] * vs[c][d];
                 const float u = scale * du, ac = params[corr + (min(l, PT_CORRL) - 1) * heads + h];
                 sc += ac * pyr_ln_cosh(u);
                 coef = ac * tanhf(u);
@@ -1576,16 +1597,19 @@ extern "C" __global__ void __launch_bounds__(PT_THREADS) pyramid_tile_fwd(const 
             al[q] = alpha;
         }
         __syncthreads();
+        if (corr >= 0) {
+            pyr_tile_load_part(tl, kh, qkv, pk, pv, s, seq_len, w, h, hd, ks, 1);
+            pyr_tile_load_part(tl, kh, qkv, pk, pv, s, seq_len, w, h, hd, vs, 3);
+        }
         for (int i = 0; i < PT_PER_THREAD; i++) {
             const int idx = tid + i * PT_THREADS;
             if (idx < PT_Q * d2) {
                 const int qq = idx / d2, d = idx % d2;
                 float acc = o[i] * al[qq];
-                for (int cc = 0; cc < PT_C; cc++) {
-                    float v = vs[cc][d];
-                    const float k = cv[qq][cc];
-                    if (k != 0.0f) v += k * pyr_detail_value(qkv, pv, tl.cl[cc], pyr_child_row(tl, s, seq_len, cc), w, h, hd, d);
-                    acc += ps[qq][cc] * v;
+                if (corr < 0) {
+                    for (int cc = 0; cc < PT_C; cc++) acc += ps[qq][cc] * vs[cc][d];
+                } else {
+                    for (int cc = 0; cc < PT_C; cc++) acc += ps[qq][cc] * (ks[cc][d] + cv[qq][cc] * vs[cc][d]);
                 }
                 o[i] = acc;
             }
@@ -1654,23 +1678,32 @@ extern "C" __global__ void __launch_bounds__(PT_THREADS) pyramid_tile_bwd(const 
         pyr_tile_chunk(tl, c0);
         pyr_tile_load(tl, kh, qkv, pk, pv, s, seq_len, w, h, hd, ks, vs);
         float p = 0.0f, ds = 0.0f, du = 0.0f, pt = 0.0f;
-        if (pyr_tile_valid(tl, q, c)) {
-            float dot = 0.0f, dp = 0.0f;
+        const bool valid = pyr_tile_valid(tl, q, c);
+        float dot = 0.0f, dp = 0.0f, uq = 0.0f, odv = 0.0f;
+        if (valid) {
             for (int d = 0; d < d2; d++) {
                 dot += qs[q][d] * ks[c][d];
                 dp += dos[q][d] * vs[c][d];
             }
+        }
+        if (corr >= 0) {
+            // The buffers now take the detail keys and values (D = (first child - second child) / 2).
+            __syncthreads();
+            pyr_tile_load_part(tl, kh, qkv, pk, pv, s, seq_len, w, h, hd, ks, 2);
+            pyr_tile_load_part(tl, kh, qkv, pk, pv, s, seq_len, w, h, hd, vs, 3);
+            if (valid && tl.cl[c] > 0) {
+                for (int d = 0; d < d2; d++) {
+                    uq += qs[q][d] * ks[c][d];
+                    odv += dos[q][d] * vs[c][d];
+                }
+            }
+        }
+        if (valid) {
             const int l = tl.cl[c];
             float sc = scale * dot + (0.69314718f + a) * l + (l > 0 ? cbias : 0.0f);
             const bool cor = corr >= 0 && l > 0;
-            float u = 0.0f, ac = 0.0f, th = 0.0f, odv = 0.0f;
+            float u = 0.0f, ac = 0.0f, th = 0.0f;
             if (cor) {
-                const i64 r1 = pyr_child_row(tl, s, seq_len, c);
-                float uq = 0.0f;
-                for (int d = 0; d < d2; d++) {
-                    uq += qs[q][d] * pyr_detail_key(kh, pk, l, r1, w, h, hd, d);
-                    odv += dos[q][d] * pyr_detail_value(qkv, pv, l, r1, w, h, hd, d);
-                }
                 u = scale * uq;
                 ac = params[corr + (min(l, PT_CORRL) - 1) * heads + h];
                 th = tanhf(u);
@@ -1697,12 +1730,22 @@ extern "C" __global__ void __launch_bounds__(PT_THREADS) pyramid_tile_bwd(const 
             if (idx < PT_Q * d2) {
                 const int qq = idx / d2, d = idx % d2;
                 float acc = 0.0f;
-                for (int cc = 0; cc < PT_C; cc++) {
-                    acc += dss[qq][cc] * ks[cc][d];
-                    const float g = dus[qq][cc];
-                    if (g != 0.0f) acc += g * pyr_detail_key(kh, pk, tl.cl[cc], pyr_child_row(tl, s, seq_len, cc), w, h, hd, d);
-                }
+                // Without the correction ks holds the keys; with it the detail keys (the keys follow below).
+                for (int cc = 0; cc < PT_C; cc++) acc += (corr < 0 ? dss[qq][cc] : dus[qq][cc]) * ks[cc][d];
                 dq[i] += acc;
+            }
+        }
+        if (corr >= 0) {
+            __syncthreads();
+            pyr_tile_load_part(tl, kh, qkv, pk, pv, s, seq_len, w, h, hd, ks, 0);
+            for (int i = 0; i < PT_PER_THREAD; i++) {
+                const int idx = tid + i * PT_THREADS;
+                if (idx < PT_Q * d2) {
+                    const int qq = idx / d2, d = idx % d2;
+                    float acc = 0.0f;
+                    for (int cc = 0; cc < PT_C; cc++) acc += dss[qq][cc] * ks[cc][d];
+                    dq[i] += acc;
+                }
             }
         }
         for (int idx = tid; idx < PT_C * d2; idx += PT_THREADS) {
