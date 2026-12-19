@@ -1427,3 +1427,20 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
   - Torus2 ist hier sogar langsamer, weil sein Kopf noch über den allgemeinen Weg (f32, alle Klassen) läuft.
   - Die alten CPU-Kurzläufe (Breite 128, 6 Layers, 800 Schritte) sahen Torus2 klar vorn (4,573 gegen 4,989 mit
     Softmax), auf der GPU nach 5.400 Schritten aber hinten (3,036 gegen 3,017): kurze Läufe bevorzugen kleine Köpfe.
+
+12n. Modellwahl: drei Läufe mit 9.000 Schritten (19.12.2026, vom Nutzer freigegeben)
+  Kaggle T4, seq_len 2048, Batch 4 x 2048 Token, LR 6e-4 (Warmup 500, Kosinus bis 6e-5), gleiche Daten.
+    Val-Loss bei Schritt     1500    3000    4500    6000    7500    9000    Tok/s   Dauer
+    bayes-triple             3,9004  3,4132  3,1093  2,9650  2,8716  2,8251  7.485   2,78 h
+    bayes-triple-pyramid512  3,9123  3,4351  3,1258  2,9747  2,8788  2,8321  5.985   3,47 h
+    bayes-triple-delta       3,8933  3,4701  3,1793  3,0043  2,8983  2,8483  6.989   2,97 h
+  Loss nach Position bei 9000 (0-256 / 256-512 / 512-1024 / 1024-2048):
+    bayes-triple             2,9092 / 2,8775 / 2,8454 / 2,7808
+    bayes-triple-pyramid512  2,9145 / 2,8832 / 2,8546 / 2,7875
+    bayes-triple-delta       2,9218 / 2,9017 / 2,8702 / 2,8055
+  - bayes-triple ist ab Schritt 2000 bei jedem Messpunkt vorn, auch hinter dem 512er-Fenster (1024-2048), und am
+    schnellsten. Die Pyramide bringt auch beim langen Kontext nichts und kostet 20 % Tempo; die Delta-Regel ist nur
+    ganz am Anfang besser und liegt am Ende 0,023 zurück.
+  - Der frühere Vorsprung von pyramid512 (Runde 13, ~5.000 Schritte) bestätigt sich mit mehr Schritten nicht.
+  Entscheidung (Empfehlung): bayes-triple mit vollem Softmax-Kopf (int8 für die CPU-Generierung, siehe 12m)
+  für das lange Training.
