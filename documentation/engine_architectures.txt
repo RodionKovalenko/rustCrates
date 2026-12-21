@@ -1444,3 +1444,16 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
   - Der frühere Vorsprung von pyramid512 (Runde 13, ~5.000 Schritte) bestätigt sich mit mehr Schritten nicht.
   Entscheidung (Empfehlung): bayes-triple mit vollem Softmax-Kopf (int8 für die CPU-Generierung, siehe 12m)
   für das lange Training.
+
+12o. Langes Training von bayes-triple, Teil 1 (21.12.2026, vom Nutzer freigegeben)
+  Kaggle T4, Notebook pretrain_engine.ipynb (Slug engine-lm-bayes-triple), voller Softmax-Kopf, seq_len 2048,
+  Batch 4 x 2048 Token, LR-Spitze 6e-4, ein Plan (Warmup 500, Kosinus bis 10 %) über TOTAL_STEPS = 100.000 für alle
+  Teile. GPU-Check vor dem Training: OK (Loss CPU = GPU = 11,634747).
+    Schritt     1000    3000    5000    7000    9000    15000   20000   25000   30000   35500   35943
+    Val-Loss    4,2380  3,4472  3,1221  2,9757  2,8816  2,7172  2,6666  2,6318  2,5936  2,5477  2,5483
+  - Zeitlimit 11,5 h bei Schritt 35.943 (294 M Token, ~7.200 Token/s, LR noch 4,48e-4). Checkpoint = bester
+    Stand, Schritt 35.500 (2,5477); Resume setzt dort fort.
+  - Bei Schritt 9.000 2,8816 gegen 2,8251 im 9k-Lauf: erwartet, weil der lange Plan die Lernrate noch hoch hält.
+    Die Kurve fällt weiter (~0,005 pro 1.000 Schritte zuletzt).
+  - Loss nach Position (Schritt 35.943): 0-256 2,6309 | 256-512 2,5891 | 512-1024 2,5809 | 1024-2048 2,5012.
+  Plan: Teil 2 mit dem Rest der Wochenquote (~7 h, bis ~Schritt 57.000), Teil 3 und 4 ab 26.12. bis 100.000.
