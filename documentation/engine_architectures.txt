@@ -1457,3 +1457,13 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
     Die Kurve fällt weiter (~0,005 pro 1.000 Schritte zuletzt).
   - Loss nach Position (Schritt 35.943): 0-256 2,6309 | 256-512 2,5891 | 512-1024 2,5809 | 1024-2048 2,5012.
   Plan: Teil 2 mit dem Rest der Wochenquote (~7 h, bis ~Schritt 57.000), Teil 3 und 4 ab 26.12. bis 100.000.
+  Nachtrag (22.12.2026): Teil 2 (Slug engine-lm-bayes-triple-2, Resume, 7,5 h).
+  - Fortgesetzt bei Schritt 35.500 mit AdamW-Momenten (Val beim Start 2,5477), gleicher Plan bis 100.000.
+    Schritt     36000   42000   48000   51000   54000   57000   58258
+    Val-Loss    2,5438  2,5243  2,5075  2,4968  2,4870  2,4757  2,4736
+  - Zeitlimit bei Schritt 58.258 (477 M Token, ~7.000 Token/s, LR jetzt 2,63e-4). Checkpoint = Schritt 58.258.
+  - Loss nach Position: 0-256 2,5592 | 256-512 2,5143 | 512-1024 2,5085 | 1024-2048 2,4246.
+  - CPU-Textprobe (Greedy, Strafe 1,3): "Berlin ist die Hauptstadt des Landes. / Geschichte / Die Stadt wurde im
+    Jahr 1230 erstmals urkundlich ... erwähnt"; "Die Photosynthese ist ein Prozess, bei dem die Wirkstoffe der
+    Pflanzen ... aufgenommen werden." Sätze und Artikelaufbau stimmen, Fakten noch nicht.
+  Rest: 41.742 Schritte ~ 16,5 h ab dem Quota-Reset am 26.12. (zwei Läufe).
