@@ -1467,3 +1467,14 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
     Jahr 1230 erstmals urkundlich ... erwähnt"; "Die Photosynthese ist ein Prozess, bei dem die Wirkstoffe der
     Pflanzen ... aufgenommen werden." Sätze und Artikelaufbau stimmen, Fakten noch nicht.
   Rest: 41.742 Schritte ~ 16,5 h ab dem Quota-Reset am 26.12. (zwei Läufe).
+  Nachtrag (26.12.2026): Teil 3 (Slug engine-lm-bayes-triple-3, Resume, 11,5 h).
+  - Fortgesetzt bei Schritt 58.258 mit AdamW-Momenten; Zeitlimit bei Schritt 95.095 (779 M Token, ~6.600 Token/s,
+    LR 6,3e-5). Checkpoint = bester Stand, Schritt 94.000 (2,3707).
+    Schritt     59000   63000   67000   71000   75000   79000   83000   87000   91000   94000   95095
+    Val-Loss    2,4700  2,4514  2,4399  2,4305  2,4173  2,4039  2,3920  2,3842  2,3763  2,3707  2,3710
+  - Loss nach Position: 0-256 2,4576 | 256-512 2,4084 | 512-1024 2,4064 | 1024-2048 2,3222.
+  - CPU-Textprobe (Greedy): "Berlin ist die Hauptstadt der DDR. / Geschichte / Die Stadt wurde am 1. Januar 1871
+    gegründet ..."; "Die Photosynthese ist ein Prozess, bei dem die Wasserstoffatome in den Zellkern der Zelle
+    eingedrungen sind. / Einzelnachweise / Zellbiologie". Wikipedia-Aufbau (Abschnitte, Kategorien) gelernt;
+    Fakten teils plausibel, teils falsch.
+  - Teil 4 (Slug engine-lm-bayes-triple-4) gestartet für die letzten ~6.000 Schritte bis 100.000.
