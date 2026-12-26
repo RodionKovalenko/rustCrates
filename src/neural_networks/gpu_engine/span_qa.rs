@@ -273,7 +273,8 @@ pub fn finetune_span<B: Backend>(backend: B, settings: &FinetuneSettings) -> Res
     if train.is_empty() || test.is_empty() {
         return Err(format!("no {}* / {}* questions in {}", settings.train_prefix, settings.test_prefix, settings.data_dir.display()).into());
     }
-    let (config, params, _, base_state) = load_checkpoint(&settings.base).map_err(|e| format!("{}: {e}", settings.base.display()))?;
+    let (mut config, params, _, base_state) = load_checkpoint(&settings.base).map_err(|e| format!("{}: {e}", settings.base.display()))?;
+    config.seq_len = settings.seq_len.unwrap_or(config.seq_len);
     println!("Span fine-tuning of {} (pretraining step {}, validation loss {:?}): {:?}", settings.base.display(), base_state.step, base_state.best_val_loss, config);
     config.select_tokenizer()?;
     let pad = token_id("<eos>").ok_or("the tokenizer has no <eos> token")?;

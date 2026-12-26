@@ -319,6 +319,10 @@ pub struct FinetuneSettings {
     pub seed: u64,
     /// Answers as a span of the context (start / end position heads, `span_qa`) instead of generated text.
     pub span: bool,
+    /// Sequence length of the fine-tuning (env SEQ_LEN; default: that of the pretrained model). The parameters do
+    /// not depend on it; GermanQuAD contexts are mostly short, so 512 instead of a pretraining length of 2048 saves
+    /// padding and memory (longer contexts are cut into windows).
+    pub seq_len: Option<usize>,
 }
 
 impl FinetuneSettings {
@@ -332,6 +336,7 @@ impl FinetuneSettings {
             epochs: 3,
             batch_size: 16,
             micro_batch: std::env::var("MICRO_BATCH").ok().and_then(|m| m.parse().ok()).unwrap_or(16),
+            seq_len: std::env::var("SEQ_LEN").ok().and_then(|m| m.parse().ok()).filter(|&n: &usize| n > 0),
             learning_rate: 5e-5,
             warmup_steps: 100,
             eval_every: 200,
@@ -365,7 +370,8 @@ pub fn finetune<B: Backend>(backend: B, settings: &FinetuneSettings) -> Result<(
     if train.is_empty() || test.is_empty() {
         return Err(format!("no {}* / {}* questions in {}", settings.train_prefix, settings.test_prefix, settings.data_dir.display()).into());
     }
-    let (config, params, _, base_state) = load_checkpoint(&settings.base).map_err(|e| format!("{}: {e}", settings.base.display()))?;
+    let (mut config, params, _, base_state) = load_checkpoint(&settings.base).map_err(|e| format!("{}: {e}", settings.base.display()))?;
+    config.seq_len = settings.seq_len.unwrap_or(config.seq_len);
     println!("Fine-tuning {} (pretraining step {}, validation loss {:?})", settings.base.display(), base_state.step, base_state.best_val_loss);
     config.select_tokenizer()?;
     let eos = token_id("<eos>").ok_or("the tokenizer has no <eos> token")?;
