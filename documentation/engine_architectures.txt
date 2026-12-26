@@ -1478,3 +1478,14 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
     eingedrungen sind. / Einzelnachweise / Zellbiologie". Wikipedia-Aufbau (Abschnitte, Kategorien) gelernt;
     Fakten teils plausibel, teils falsch.
   - Teil 4 (Slug engine-lm-bayes-triple-4) gestartet für die letzten ~6.000 Schritte bis 100.000.
+  Nachtrag (26.12.2026): Teil 4 (Slug engine-lm-bayes-triple-4) und Abschluss.
+  - Fortgesetzt bei Schritt 94.000, Ende bei 100.000 nach 1,78 h (~7.800 Token/s, 819 M Token insgesamt).
+    Schritt     97000   97500   98000   99000   100000
+    Val-Loss    2,3706  2,3696  2,3681  2,3696  2,3690
+  - Endstand: bester Checkpoint Schritt 98.000, Val 2,3681 (9k-Testlauf: 2,8251). Die letzten ~4.000 Schritte bei
+    LR 6e-5 bringen kaum noch etwas (Kurve flach): weiteres Pretraining bräuchte mehr Daten / einen neuen Plan.
+  - Loss nach Position (100.000): 0-256 2,4548 | 256-512 2,4112 | 512-1024 2,4072 | 1024-2048 2,3179.
+  - CPU-Generierung mit dem fertigen Modell: f32 ~78 Tok/s, int8 ~85 Tok/s (50 Token, kurzer Prompt); Greedy-Text
+    bei "Berlin ist die Hauptstadt" mit f32 und int8 identisch ("... des Landes. / Geschichte / Die Stadt wurde
+    im Jahr 1851 gegründet ..."), bei der Photosynthese ab dem 12. Token verschieden, beide grammatisch.
+  - GPU-Zeit des Trainings: 11,5 + 7,5 + 11,5 + 1,8 h ~ 32 h.
