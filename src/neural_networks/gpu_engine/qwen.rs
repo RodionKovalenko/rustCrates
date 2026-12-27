@@ -252,7 +252,20 @@ impl QwenModel {
     /// Loads `config.json` and `model.safetensors` from a Hugging Face model folder.
     pub fn load(dir: &Path, precision: QwenPrecision) -> Result<Self, String> {
         let config: QwenConfig = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).map_err(|e| format!("config.json: {e}"))?).map_err(|e| format!("config.json: {e}"))?;
-        let mut t = read_safetensors(&dir.join("model.safetensors"))?;
+        let mut t = HashMap::new();
+        let single = dir.join("model.safetensors");
+        if single.exists() {
+            t = read_safetensors(&single)?;
+        } else {
+            // Sharded checkpoint: model.safetensors.index.json names the files.
+            let index: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("model.safetensors.index.json")).map_err(|e| format!("no model.safetensors and no index: {e}"))?).map_err(|e| format!("index: {e}"))?;
+            let mut files: Vec<String> = index["weight_map"].as_object().ok_or("index without weight_map")?.values().filter_map(|v| v.as_str().map(String::from)).collect();
+            files.sort();
+            files.dedup();
+            for f in files {
+                t.extend(read_safetensors(&dir.join(f))?);
+            }
+        }
         let separate_head = !config.tie_word_embeddings && t.contains_key("lm_head.weight");
         let mut take = |name: &str, shape: &[usize]| -> Result<Vec<f32>, String> {
             let (s, v) = t.remove(name).ok_or(format!("tensor {name} missing"))?;

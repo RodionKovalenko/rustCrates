@@ -1509,3 +1509,17 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
     3,9 Millionen", "an der Spree und der Havel", "am 9. November 1989", "Chlorophyll"; falsch "Seit wann ...
     Bundestag?" -> "9. November 1989" (richtig 1999); zu lang bei "Was wird gebildet?" und "Wer betreibt ...?".
   Nächste Schritte: 2 Epochen statt 3 (oder Bewertung des besten Stands auf allen Fragen).
+
+Nachtrag 12q: Qwen3 in der Engine (Weg 1: offenes Modell, Apache 2.0)
+- Neues Modul src/neural_networks/gpu_engine/qwen.rs: lädt config.json, model.safetensors (auch geteilt, bf16/f16/f32)
+  und tokenizer.json eines Hugging-Face-Qwen3-Modells; GQA, QK-Norm pro Kopf, HF-RoPE (rotate_half, Basis 1e6),
+  SwiGLU, gebundener Kopf; Key/Value-Cache, f32 oder int8 (Gruppen von 64).
+- Befehle: qwen-check <dir> <ref> [f32|int8], qwen-generate <dir> [--tokens N] [--precision f32|int8] [--raw] <text>.
+- Qwen3-0.6B gegen die Referenz-Implementierung: f32 Logits-Abweichung 1e-4, Top-1 13/13, gieriger Chat-Text
+  identisch; int8 Top-1 12/13 (max. Abweichung 3.3), gleicher Chat-Text.
+- CPU (4 Kerne): 0.6B f32 ~7 tok/s, int8 ~10 tok/s; 1.7B f32 2.8 tok/s, int8 3.9 tok/s (int8-Pfad noch skalar).
+- Deutsche Tests:
+  0.6B: Zusammenfassung = gekürzte Wiederholung; DE->EN gut; EN->DE schwach ("verlängert", "sick"); Korrektur
+        unbrauchbar; Rust-Ownership-Fehler falsch erklärt; Stimmungsanalyse holprig; Kriegsende falsch.
+  1.7B: Zusammenfassung brauchbar; EN->DE korrekt; Korrektur halb (Freund, spannend ja, "habe ... gegangen" nein);
+        Code-Fehler nicht gefunden; Analyse richtig, aber holpriges Deutsch; Kriegsende falsch.
