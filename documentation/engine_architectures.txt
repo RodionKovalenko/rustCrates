@@ -1489,3 +1489,23 @@ Größen (GPU-Modell; CPU-Versuch: w = 128):
     bei "Berlin ist die Hauptstadt" mit f32 und int8 identisch ("... des Landes. / Geschichte / Die Stadt wurde
     im Jahr 1851 gegründet ..."), bei der Photosynthese ab dem 12. Token verschieden, beide grammatisch.
   - GPU-Zeit des Trainings: 11,5 + 7,5 + 11,5 + 1,8 h ~ 32 h.
+
+12p. Faktenwissen und GermanQuAD-Feintuning des fertigen bayes-triple (26./27.12.2026)
+  Faktenprobe (Lückentext, Greedy, 30 einfache Fakten wie "Die Hauptstadt von Frankreich ist"): 1/30 richtig
+  (großzügig 3/30). 51 M Parameter und 819 M Token reichen für Sprache und Artikelaufbau, nicht für Weltwissen.
+  GermanQuAD, Antwort als Textstelle (span), 3 Epochen, LR 5e-5 (Kopf 5e-4), Batch 16, Kaggle T4, 0,57 h.
+  - Erster Versuch: CUDA out of memory, weil jede Frage auf seq_len 2048 des Pretrainings aufgefüllt wurde. Jetzt
+    nimmt das Feintuning SEQ_LEN (Notebook: 512; die Parameter hängen nicht von der Länge ab, längere Kontexte werden
+    in Fenster geteilt).
+    Epoche   Exact Match   F1       Testfragen
+    1        10,3 %        25,2 %   300
+    2        12,0 %        27,9 %   300
+    3         9,5 %        26,1 %   alle 1.722
+  - Test-Span-Loss am besten bei Schritt 1.400 (3,609; gespeichert), danach steigt er (Epoche 3 überangepasst:
+    Train ~2,35 gegen Test ~3,8). Die Zahl für alle Testfragen gilt für den Stand nach Epoche 3, nicht den
+    gespeicherten.
+  - Zum Vergleich das alte rm-Modell (Abschnitt 8): EM 6,8 % / F1 19,0 %. Besser um ~3-5 / ~7-9 Punkte.
+  - Beispiele auf der CPU (engine-qa, 0,5 s pro Frage), eigener Text über Berlin / Photosynthese: richtig "rund
+    3,9 Millionen", "an der Spree und der Havel", "am 9. November 1989", "Chlorophyll"; falsch "Seit wann ...
+    Bundestag?" -> "9. November 1989" (richtig 1999); zu lang bei "Was wird gebildet?" und "Wer betreibt ...?".
+  Nächste Schritte: 2 Epochen statt 3 (oder Bewertung des besten Stands auf allen Fragen).
