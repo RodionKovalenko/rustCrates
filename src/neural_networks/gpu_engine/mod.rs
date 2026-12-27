@@ -17,6 +17,7 @@ pub mod cuda;
 pub mod finetune;
 pub mod generate;
 pub mod model;
+pub mod qwen;
 pub mod recall;
 pub mod span_qa;
 pub mod train;

@@ -57,6 +57,11 @@ Own GPU engine (hand-written backward pass; on a GPU build with --features gpu-e
                                                      continue a text with the engine model (STORAGE/engine_lm)
   engine-finetune [qa folder] [epochs] [learning_rate] [f16|f32]
                                                      fine-tune STORAGE/engine_lm on GermanQuAD -> STORAGE/engine_qa
+  qwen-generate <model dir> [--tokens N] [--precision f32|int8] [--raw] <text>
+                                                     Qwen3 checkpoint of Hugging Face (config.json, model.safetensors,
+                                                     tokenizer.json) on the CPU: answer a chat message (--raw: continue
+                                                     the text); greedy, key/value cache
+  qwen-check <model dir> <reference dir> [f32|int8]  logits against logits.bin / ref.json of the reference
   engine-qa <context file> <question>               answer a question about a text with STORAGE/engine_qa
                                                        (no data needed; default: 4 f16 5)
 
@@ -114,6 +119,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("engine-generate") => engine_generate_command(&args)?,
         Some("engine-finetune") => engine_finetune_command(&args)?,
         Some("engine-qa") => engine_qa_command(&args)?,
+        Some("qwen-check") => qwen_check_command(&args)?,
+        Some("qwen-generate") => qwen_generate_command(&args)?,
         #[cfg(feature = "candle")]
         Some("lm-generate") => lm_generate_command(&args)?,
         Some("predict") => predict(ModelKind::Rm, &args)?,
@@ -656,6 +663,102 @@ fn engine_finetune_command(args: &[String]) -> Result<(), Box<dyn std::error::Er
         println!("Built without the feature gpu-engine: fine-tuning on the CPU (f32, slow).");
         finetune(neural_networks::neural_networks::gpu_engine::cpu::CpuBackend, &settings)?;
     }
+    Ok(())
+}
+
+fn qwen_tokenizer(dir: &std::path::Path) -> Result<tokenizers::Tokenizer, Box<dyn std::error::Error>> {
+    tokenizers::Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| format!("tokenizer.json: {e}").into())
+}
+
+/// qwen-check <model dir> <reference dir> [f32|int8]: compares the logits with those of the reference implementation.
+fn qwen_check_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use neural_networks::neural_networks::gpu_engine::qwen::{QwenModel, QwenPrecision};
+    let dir = std::path::Path::new(args.get(2).ok_or("usage: qwen-check <model dir> <reference dir> [f32|int8]")?);
+    let reference = std::path::Path::new(args.get(3).ok_or("usage: qwen-check <model dir> <reference dir> [f32|int8]")?);
+    let precision: QwenPrecision = args.get(4).map(|p| p.parse()).transpose()?.unwrap_or(QwenPrecision::F32);
+    let started = std::time::Instant::now();
+    let model = QwenModel::load(dir, precision)?;
+    println!("loaded in {:.1} s ({precision:?})", started.elapsed().as_secs_f64());
+    let r: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(reference.join("ref.json"))?)?;
+    let ids: Vec<u32> = r["ids"].as_array().ok_or("ref.json: ids")?.iter().map(|v| v.as_u64().unwrap_or(0) as u32).collect();
+    let tokenizer = qwen_tokenizer(dir)?;
+    let text = "Berlin ist die Hauptstadt von Deutschland. Die Stadt liegt an der";
+    let own: Vec<u32> = tokenizer.encode(text, false).map_err(|e| e.to_string())?.get_ids().to_vec();
+    println!("tokenizer: {} (ids {:?})", if own == ids { "same ids as the reference" } else { "DIFFERENT ids" }, own);
+    let bytes = std::fs::read(reference.join("logits.bin"))?;
+    let expected: Vec<f32> = bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    let v = model.config.vocab_size;
+    // All positions in one pass, then the same positions one token at a time (the cache path).
+    let mut cache = model.new_cache();
+    let started = std::time::Instant::now();
+    let all = model.forward(&mut cache, &ids, true);
+    println!("prefill of {} tokens: {:.2} s", ids.len(), started.elapsed().as_secs_f64());
+    let mut cache = model.new_cache();
+    let mut stepped = Vec::new();
+    let started = std::time::Instant::now();
+    for &id in &ids {
+        stepped.extend(model.forward(&mut cache, &[id], false));
+    }
+    println!("{} single steps: {:.2} s ({:.1} ms per token)", ids.len(), started.elapsed().as_secs_f64(), 1000.0 * started.elapsed().as_secs_f64() / ids.len() as f64);
+    for (name, got) in [("prefill", &all), ("steps", &stepped)] {
+        let (mut worst, mut same) = (0.0f32, 0);
+        for t in 0..ids.len() {
+            let (a, b) = (&got[t * v..(t + 1) * v], &expected[t * v..(t + 1) * v]);
+            worst = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(worst, f32::max);
+            let arg = |x: &[f32]| x.iter().enumerate().fold((0, f32::NEG_INFINITY), |m, (i, &y)| if y > m.1 { (i, y) } else { m }).0;
+            same += (arg(a) == arg(b)) as usize;
+        }
+        let scale = expected.iter().fold(0f32, |m, x| m.max(x.abs()));
+        println!("{name}: largest logit difference {worst:.4} (logits up to {scale:.1}), same top-1 token at {same} of {} positions", ids.len());
+    }
+    Ok(())
+}
+
+/// qwen-generate <model dir> [--tokens N] [--precision f32|int8] [--raw] <text>: greedy answer with the cache.
+fn qwen_generate_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use neural_networks::neural_networks::gpu_engine::qwen::{chat_prompt, QwenModel, QwenPrecision};
+    let usage = "usage: qwen-generate <model dir> [--tokens N] [--precision f32|int8] [--raw] <text>";
+    let dir = std::path::Path::new(args.get(2).ok_or(usage)?);
+    let (mut tokens, mut precision, mut raw, mut words) = (200usize, QwenPrecision::Int8, false, Vec::new());
+    let mut i = 3;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tokens" => { tokens = args.get(i + 1).ok_or(usage)?.parse()?; i += 1; }
+            "--precision" => { precision = args.get(i + 1).ok_or(usage)?.parse()?; i += 1; }
+            "--raw" => raw = true,
+            other => words.push(other.to_string()),
+        }
+        i += 1;
+    }
+    let text = if words.is_empty() { read_input("Text: ")? } else { words.join(" ") };
+    let model = QwenModel::load(dir, precision)?;
+    let tokenizer = qwen_tokenizer(dir)?;
+    let prompt = if raw { text.clone() } else { chat_prompt(&text) };
+    let ids: Vec<u32> = tokenizer.encode(prompt.as_str(), false).map_err(|e| e.to_string())?.get_ids().to_vec();
+    let stop: Vec<u32> = ["<|im_end|>", "<|endoftext|>"].iter().filter_map(|t| tokenizer.token_to_id(t)).collect();
+    let mut cache = model.new_cache();
+    let started = std::time::Instant::now();
+    let mut logits = model.forward(&mut cache, &ids, false);
+    let prefill = started.elapsed().as_secs_f64();
+    let mut out: Vec<u32> = Vec::new();
+    let started = std::time::Instant::now();
+    let mut printed = 0;
+    while out.len() < tokens {
+        let next = logits.iter().enumerate().fold((0u32, f32::NEG_INFINITY), |m, (i, &y)| if y > m.1 { (i as u32, y) } else { m }).0;
+        if stop.contains(&next) {
+            break;
+        }
+        out.push(next);
+        let so_far = tokenizer.decode(&out, true).map_err(|e| e.to_string())?;
+        if so_far.len() > printed && !so_far.ends_with('\u{FFFD}') {
+            print!("{}", &so_far[printed..]);
+            std::io::Write::flush(&mut std::io::stdout())?;
+            printed = so_far.len();
+        }
+        logits = model.forward(&mut cache, &[next], false);
+    }
+    let seconds = started.elapsed().as_secs_f64();
+    println!("\n({} prompt tokens in {prefill:.1} s; {} tokens in {seconds:.1} s, {:.1} tokens/s, {precision:?})", ids.len(), out.len(), out.len() as f64 / seconds.max(1e-9));
     Ok(())
 }
 
