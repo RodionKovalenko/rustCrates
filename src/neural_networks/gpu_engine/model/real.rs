@@ -202,7 +202,8 @@ impl<B: Backend> Model<B> {
     fn real_workspace(&mut self, batch: usize) -> RealWorkspace<B> {
         let rows = batch * self.config.seq_len;
         if let Some(ws) = self.real_ws.take() {
-            if ws.rows == rows {
+            // The attention probabilities depend on the sequence length, not only on the rows.
+            if ws.rows == rows && ws.batch == batch {
                 return ws;
             }
         }

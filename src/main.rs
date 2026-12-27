@@ -64,8 +64,11 @@ Own GPU engine (hand-written backward pass; on a GPU build with --features gpu-e
   qwen-import <model dir> <checkpoint prefix> [seq_len]
                                                      Qwen3 checkpoint -> engine checkpoint (real model with GQA,
                                                      QK norm, tied head) for training and fine-tuning
-  qwen-export <checkpoint prefix> <original dir> <out dir>
-                                                     engine checkpoint -> Hugging Face folder (f32 safetensors)
+  chat-tune <data dir> [f16|f32]                     instruction fine-tuning of an imported Qwen3 model on
+                                                     train.jsonl / test.jsonl (chat messages); env BASE_MODEL,
+                                                     CHECKPOINT, ROWS, ACCUMULATION, EPOCHS, LEARNING_RATE, MAX_HOURS
+  qwen-export <checkpoint prefix> <original dir> <out dir> [bf16]
+                                                     engine checkpoint -> Hugging Face folder (f32 or bf16 safetensors)
   qwen-engine-check <checkpoint prefix> <reference dir>
                                                      logits of the engine model (CPU) against the reference
   qwen-check <model dir> <reference dir> [f32|int8]  logits against logits.bin / ref.json of the reference
@@ -129,6 +132,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("qwen-check") => qwen_check_command(&args)?,
         Some("qwen-generate") => qwen_generate_command(&args)?,
         Some("qwen-import") => qwen_import_command(&args)?,
+        Some("chat-tune") => chat_tune_command(&args)?,
         Some("qwen-export") => qwen_export_command(&args)?,
         Some("qwen-engine-check") => qwen_engine_check_command(&args)?,
         #[cfg(feature = "candle")]
@@ -740,13 +744,37 @@ fn qwen_import_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
+/// chat-tune <data dir> [f16|f32]
+fn chat_tune_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use neural_networks::neural_networks::gpu_engine::chat_tune::{chat_tune, ChatTuneSettings};
+    #[allow(unused_mut)]
+    let mut settings = ChatTuneSettings::new(args.get(2).map(String::as_str).unwrap_or("datasets/chat"));
+    let half = args.get(3).is_none_or(|p| p != "f32");
+    #[cfg(feature = "gpu-engine")]
+    {
+        use neural_networks::neural_networks::gpu_engine::cuda::{CudaBackend, Precision};
+        let backend = CudaBackend::new(0, if half { Precision::F16 } else { Precision::F32 })?;
+        println!("GPU: {} ({} GEMMs)", backend.device_name(), if half { "f16 tensor-core" } else { "f32" });
+        settings.loss_scaling = half;
+        chat_tune(backend, &settings)?;
+    }
+    #[cfg(not(feature = "gpu-engine"))]
+    {
+        let _ = half;
+        println!("Built without the feature gpu-engine: fine-tuning on the CPU (f32, slow).");
+        chat_tune(neural_networks::neural_networks::gpu_engine::cpu::CpuBackend, &settings)?;
+    }
+    Ok(())
+}
+
 /// qwen-export <checkpoint prefix> <original dir> <out dir>
 fn qwen_export_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     use neural_networks::neural_networks::gpu_engine::{qwen, train::load_checkpoint};
-    let usage = "usage: qwen-export <checkpoint prefix> <original dir> <out dir>";
+    let usage = "usage: qwen-export <checkpoint prefix> <original dir> <out dir> [bf16]";
     let (config, params, _, state) = load_checkpoint(std::path::Path::new(args.get(2).ok_or(usage)?))?;
     let out = std::path::Path::new(args.get(4).ok_or(usage)?);
-    qwen::export(&config, &params, std::path::Path::new(args.get(3).ok_or(usage)?), out)?;
+    let bf16 = args.get(5).is_some_and(|p| p == "bf16");
+    qwen::export(&config, &params, std::path::Path::new(args.get(3).ok_or(usage)?), out, bf16)?;
     println!("step {}: written {}", state.step, out.display());
     Ok(())
 }

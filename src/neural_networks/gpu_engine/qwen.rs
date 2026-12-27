@@ -503,8 +503,8 @@ pub fn import(dir: &Path, seq_len: usize) -> Result<(super::model::EngineConfig,
 }
 
 /// Writes engine parameters of an imported Qwen3 model as a Hugging Face folder (`model.safetensors` in f32, with
-/// `config.json` and the tokenizer files copied from `original`), loadable by `QwenModel::load` and by transformers.
-pub fn export(config: &super::model::EngineConfig, params: &[f32], original: &Path, out: &Path) -> Result<(), String> {
+/// `config.json` and the tokenizer files copied from `original`; `bf16`: half the size), loadable by `QwenModel::load` and by transformers.
+pub fn export(config: &super::model::EngineConfig, params: &[f32], original: &Path, out: &Path, bf16: bool) -> Result<(), String> {
     let qc: QwenConfig = serde_json::from_str(&std::fs::read_to_string(original.join("config.json")).map_err(|e| format!("config.json: {e}"))?).map_err(|e| format!("config.json: {e}"))?;
     if engine_config(&qc, config.seq_len, &config.tokenizer)?.layers != config.layers || qc.hidden_size != config.width {
         return Err("the checkpoint does not have the shape of the original model".into());
@@ -548,7 +548,7 @@ pub fn export(config: &super::model::EngineConfig, params: &[f32], original: &Pa
     }
     tensors.push(("model.norm.weight".into(), vec![d], params[layout.real_final_gamma..layout.real_final_gamma + d].to_vec()));
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
-    write_safetensors(&out.join("model.safetensors"), &tensors)?;
+    write_safetensors(&out.join("model.safetensors"), &tensors, bf16)?;
     for name in ["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json", "LICENSE"] {
         if original.join(name).exists() {
             std::fs::copy(original.join(name), out.join(name)).map_err(|e| format!("{name}: {e}"))?;
@@ -557,15 +557,16 @@ pub fn export(config: &super::model::EngineConfig, params: &[f32], original: &Pa
     Ok(())
 }
 
-/// Writes f32 tensors as a safetensors file.
-pub fn write_safetensors(path: &Path, tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Result<(), String> {
+/// Writes tensors as a safetensors file, in f32 or (`bf16`, rounded to nearest) bfloat16.
+pub fn write_safetensors(path: &Path, tensors: &[(String, Vec<usize>, Vec<f32>)], bf16: bool) -> Result<(), String> {
+    let size = if bf16 { 2 } else { 4 };
     use std::io::Write;
     let mut header = serde_json::Map::new();
     let mut offset = 0usize;
     for (name, shape, values) in tensors {
         assert_eq!(shape.iter().product::<usize>(), values.len(), "{name}");
-        header.insert(name.clone(), serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [offset, offset + 4 * values.len()]}));
-        offset += 4 * values.len();
+        header.insert(name.clone(), serde_json::json!({"dtype": if bf16 { "BF16" } else { "F32" }, "shape": shape, "data_offsets": [offset, offset + size * values.len()]}));
+        offset += size * values.len();
     }
     let mut header = serde_json::to_vec(&serde_json::Value::Object(header)).map_err(|e| e.to_string())?;
     while header.len() % 8 != 0 {
@@ -578,7 +579,11 @@ pub fn write_safetensors(path: &Path, tensors: &[(String, Vec<usize>, Vec<f32>)]
     w.write_all(&header).map_err(io)?;
     for (_, _, values) in tensors {
         for v in values {
-            w.write_all(&v.to_le_bytes()).map_err(io)?;
+            if bf16 {
+                w.write_all(&half::bf16::from_f32(*v).to_bits().to_le_bytes()).map_err(io)?;
+            } else {
+                w.write_all(&v.to_le_bytes()).map_err(io)?;
+            }
         }
     }
     w.flush().map_err(io)
