@@ -1562,3 +1562,14 @@ Nachtrag 12s: Destillation Qwen3-0.6B -> bayes-triple (vorbereitet)
   Test-Shards; der neue Schüler startet bei ~26 (wie bayes-triple mit 50k Vokabular: 25.1; große Anfangs-Logits).
 - Notebook kaggle/distill_qwen_engine.ipynb: Qwen3 laden + importieren, Wikipedia-Teile 0-3 mit Qwen-Tokenizer,
   GPU-Check, Training (Batch 16 x 512, LR 6e-4, 36k Schritte über ~3 Läufe), GPU-Speicher alle 5 Minuten im Log.
+
+Nachtrag 12t: Ergebnis Qwen3-0.6B Chat-Feintuning (Kaggle T4, 0.86 h)
+- 1 Epoche, 483 Schritte à 16 x 512 Zeilen, LR 1e-5, f16, ~1280 Tokens/s, keine übersprungenen Schritte.
+- Test-Antwort-Loss 1.814 -> 1.575 (100) -> 1.541 -> 1.521 -> 1.507 -> 1.501 (483).
+- Proben (CPU, f32) nach dem Feintuning: EN->DE jetzt mit "krank" (vorher "sick"), aber "verlängert" statt
+  "verschoben"; Kriegsende "1945" (vorher falsch); Korrektur und Zusammenfassung schlechter als vorher (Satz
+  unverändert bzw. wörtlich kopiert); Stimmung "positiv" (gemischt wäre richtig); Rust-Fehler nicht gefunden.
+  Fazit: der Loss sinkt deutlich, die 0.6B-Fähigkeiten bleiben begrenzt; für mehr Qualität 1.7B (passt mit Adam
+  nicht auf eine T4, braucht LoRA oder 8-bit-Optimierer) oder mehr/gezieltere Daten.
+- Die Abschluss-Proben liefen auf der GPU in einen OOM (Trainingsmodell und Adam-Momente noch belegt, während das
+  beste Checkpoint neu geladen wurde); behoben: beides wird vorher freigegeben. Der Export (bf16) war vollständig.

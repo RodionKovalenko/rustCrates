@@ -314,9 +314,13 @@ pub fn chat_tune<B: Backend>(backend: B, settings: &ChatTuneSettings) -> Result<
             }
         }
     }
+    // Free the AdamW moments and the training model (gradients, training workspace) before the best checkpoint is
+    // loaded again: both together do not fit on a T4.
+    drop((m, v));
     if saved {
         let (config, params, _, _) = load_checkpoint(&settings.checkpoint)?;
-        model = Model::from_parameters(model.backend, config, &params);
+        let Model { backend, .. } = model;
+        model = Model::from_parameters(backend, config, &params);
     }
     show(&mut model, "after")?;
     println!("done: best test answer loss {:?} (before {initial:.4}), model in {}", state.best_val_loss, settings.checkpoint.display());
