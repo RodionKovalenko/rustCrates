@@ -236,6 +236,23 @@ pub fn read_safetensors(path: &Path) -> Result<HashMap<String, (Vec<usize>, Vec<
     Ok(out)
 }
 
+/// All tensors of a Hugging Face folder: `model.safetensors` or the shards named by `model.safetensors.index.json`.
+pub fn read_checkpoint_tensors(dir: &Path) -> Result<HashMap<String, (Vec<usize>, Vec<f32>)>, String> {
+    let single = dir.join("model.safetensors");
+    if single.exists() {
+        return read_safetensors(&single);
+    }
+    let index: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("model.safetensors.index.json")).map_err(|e| format!("no model.safetensors and no index: {e}"))?).map_err(|e| format!("index: {e}"))?;
+    let mut files: Vec<String> = index["weight_map"].as_object().ok_or("index without weight_map")?.values().filter_map(|v| v.as_str().map(String::from)).collect();
+    files.sort();
+    files.dedup();
+    let mut t = HashMap::new();
+    for f in files {
+        t.extend(read_safetensors(&dir.join(f))?);
+    }
+    Ok(t)
+}
+
 fn rms_norm(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
     let mean = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
     let inv = 1.0 / (mean + eps).sqrt();
@@ -252,20 +269,7 @@ impl QwenModel {
     /// Loads `config.json` and `model.safetensors` from a Hugging Face model folder.
     pub fn load(dir: &Path, precision: QwenPrecision) -> Result<Self, String> {
         let config: QwenConfig = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).map_err(|e| format!("config.json: {e}"))?).map_err(|e| format!("config.json: {e}"))?;
-        let mut t = HashMap::new();
-        let single = dir.join("model.safetensors");
-        if single.exists() {
-            t = read_safetensors(&single)?;
-        } else {
-            // Sharded checkpoint: model.safetensors.index.json names the files.
-            let index: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("model.safetensors.index.json")).map_err(|e| format!("no model.safetensors and no index: {e}"))?).map_err(|e| format!("index: {e}"))?;
-            let mut files: Vec<String> = index["weight_map"].as_object().ok_or("index without weight_map")?.values().filter_map(|v| v.as_str().map(String::from)).collect();
-            files.sort();
-            files.dedup();
-            for f in files {
-                t.extend(read_safetensors(&dir.join(f))?);
-            }
-        }
+        let mut t = read_checkpoint_tensors(dir)?;
         let separate_head = !config.tie_word_embeddings && t.contains_key("lm_head.weight");
         let mut take = |name: &str, shape: &[usize]| -> Result<Vec<f32>, String> {
             let (s, v) = t.remove(name).ok_or(format!("tensor {name} missing"))?;
@@ -405,6 +409,179 @@ impl QwenModel {
         }
         logits
     }
+}
+
+/// Engine index e of a head vector holds Hugging Face index `rope_pair(e)`: the engine rotates the pairs (2m, 2m + 1),
+/// Hugging Face (m, m + hd / 2), both with frequency m. Applied to Q and K (and their norm gammas) alike, the scores
+/// do not change.
+fn rope_pair(e: usize, hd: usize) -> usize {
+    if e % 2 == 0 { e / 2 } else { e / 2 + hd / 2 }
+}
+
+/// The engine configuration of a Qwen3 model (the real model with grouped-query attention, QK norm, tied head).
+pub fn engine_config(c: &QwenConfig, seq_len: usize, tokenizer: &str) -> Result<super::model::EngineConfig, String> {
+    if !c.tie_word_embeddings {
+        return Err("only Qwen3 models with tied embeddings are supported (0.6B, 1.7B, 4B)".into());
+    }
+    if (c.rms_norm_eps - super::model::real::RMS_EPSILON).abs() > 1e-9 {
+        return Err(format!("rms_norm_eps {} differs from the engine's {}", c.rms_norm_eps, super::model::real::RMS_EPSILON));
+    }
+    let base = super::model::EngineConfig::preset("real").ok_or("no real preset")?;
+    Ok(super::model::EngineConfig {
+        vocab_size: c.vocab_size,
+        width: c.hidden_size,
+        layers: c.num_hidden_layers,
+        heads: c.num_attention_heads,
+        kv_heads: c.num_key_value_heads,
+        head_size: c.head_dim,
+        ffn_hidden: c.intermediate_size,
+        window: seq_len,
+        seq_len,
+        qk_norm: true,
+        tied_head: true,
+        rope_base: c.rope_theta,
+        tokenizer: tokenizer.to_string(),
+        ..base
+    })
+}
+
+/// Converts a Hugging Face Qwen3 folder into an engine configuration and parameter vector (f32).
+pub fn import(dir: &Path, seq_len: usize) -> Result<(super::model::EngineConfig, Vec<f32>), String> {
+    let qc: QwenConfig = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).map_err(|e| format!("config.json: {e}"))?).map_err(|e| format!("config.json: {e}"))?;
+    let tokenizer = dir.join("tokenizer.json");
+    let config = engine_config(&qc, seq_len, &tokenizer.to_string_lossy())?;
+    let layout = super::model::Layout::new(&config);
+    let mut t = read_checkpoint_tensors(dir)?;
+    let mut take = |name: &str, shape: &[usize]| -> Result<Vec<f32>, String> {
+        let (s, v) = t.remove(name).ok_or(format!("tensor {name} missing"))?;
+        if s != shape {
+            return Err(format!("{name}: shape {s:?}, expected {shape:?}"));
+        }
+        Ok(v)
+    };
+    let (d, f, hd) = (qc.hidden_size, qc.intermediate_size, qc.head_dim);
+    let (qd, kvd) = (qc.num_attention_heads * hd, qc.num_key_value_heads * hd);
+    let n = qd + 2 * kvd;
+    let mut p = vec![0.0f32; layout.total];
+    let e = take("model.embed_tokens.weight", &[qc.vocab_size, d])?;
+    p[layout.embedding_re..layout.embedding_re + e.len()].copy_from_slice(&e);
+    drop(e);
+    // Stored out x in (torch Linear) -> engine in x out, at column `col` of a matrix with `ld` columns; `perm` maps
+    // engine output index -> Hugging Face output index.
+    let place = |p: &mut [f32], off: usize, ld: usize, col: usize, w: &[f32], outs: usize, ins: usize, perm: &dyn Fn(usize) -> usize| {
+        for o in 0..outs {
+            let src = perm(o);
+            for i in 0..ins {
+                p[off + i * ld + col + o] = w[src * ins + i];
+            }
+        }
+    };
+    let id = |o: usize| o;
+    let per_head = |o: usize| (o / hd) * hd + rope_pair(o % hd, hd);
+    for l in 0..qc.num_hidden_layers {
+        let lo = layout.real_layers[l];
+        let pre = format!("model.layers.{l}.");
+        p[lo.attention_norm..lo.attention_norm + d].copy_from_slice(&take(&format!("{pre}input_layernorm.weight"), &[d])?);
+        place(&mut p, lo.wqkv, n, 0, &take(&format!("{pre}self_attn.q_proj.weight"), &[qd, d])?, qd, d, &per_head);
+        place(&mut p, lo.wqkv, n, qd, &take(&format!("{pre}self_attn.k_proj.weight"), &[kvd, d])?, kvd, d, &per_head);
+        place(&mut p, lo.wqkv, n, qd + kvd, &take(&format!("{pre}self_attn.v_proj.weight"), &[kvd, d])?, kvd, d, &id);
+        let qn = take(&format!("{pre}self_attn.q_norm.weight"), &[hd])?;
+        let kn = take(&format!("{pre}self_attn.k_norm.weight"), &[hd])?;
+        let (qo, ko) = (lo.q_norm.ok_or("no q norm")?, lo.k_norm.ok_or("no k norm")?);
+        for e in 0..hd {
+            p[qo + e] = qn[rope_pair(e, hd)];
+            p[ko + e] = kn[rope_pair(e, hd)];
+        }
+        place(&mut p, lo.wo, d, 0, &take(&format!("{pre}self_attn.o_proj.weight"), &[d, qd])?, d, qd, &id);
+        p[lo.ffn_norm..lo.ffn_norm + d].copy_from_slice(&take(&format!("{pre}post_attention_layernorm.weight"), &[d])?);
+        place(&mut p, lo.w1, 2 * f, 0, &take(&format!("{pre}mlp.gate_proj.weight"), &[f, d])?, f, d, &id);
+        place(&mut p, lo.w1, 2 * f, f, &take(&format!("{pre}mlp.up_proj.weight"), &[f, d])?, f, d, &id);
+        place(&mut p, lo.w2, d, 0, &take(&format!("{pre}mlp.down_proj.weight"), &[d, f])?, d, f, &id);
+    }
+    p[layout.real_final_gamma..layout.real_final_gamma + d].copy_from_slice(&take("model.norm.weight", &[d])?);
+    Ok((config, p))
+}
+
+/// Writes engine parameters of an imported Qwen3 model as a Hugging Face folder (`model.safetensors` in f32, with
+/// `config.json` and the tokenizer files copied from `original`), loadable by `QwenModel::load` and by transformers.
+pub fn export(config: &super::model::EngineConfig, params: &[f32], original: &Path, out: &Path) -> Result<(), String> {
+    let qc: QwenConfig = serde_json::from_str(&std::fs::read_to_string(original.join("config.json")).map_err(|e| format!("config.json: {e}"))?).map_err(|e| format!("config.json: {e}"))?;
+    if engine_config(&qc, config.seq_len, &config.tokenizer)?.layers != config.layers || qc.hidden_size != config.width {
+        return Err("the checkpoint does not have the shape of the original model".into());
+    }
+    let layout = super::model::Layout::new(config);
+    let (d, f, hd) = (qc.hidden_size, qc.intermediate_size, qc.head_dim);
+    let (qd, kvd) = (qc.num_attention_heads * hd, qc.num_key_value_heads * hd);
+    let n = qd + 2 * kvd;
+    let mut tensors: Vec<(String, Vec<usize>, Vec<f32>)> = Vec::new();
+    tensors.push(("model.embed_tokens.weight".into(), vec![qc.vocab_size, d], params[layout.embedding_re..layout.embedding_re + qc.vocab_size * d].to_vec()));
+    let take = |off: usize, ld: usize, col: usize, outs: usize, ins: usize, inv: &dyn Fn(usize) -> usize| -> Vec<f32> {
+        // Hugging Face row r (output) = engine column inv(r).
+        let mut w = vec![0.0f32; outs * ins];
+        for r in 0..outs {
+            let o = inv(r);
+            for i in 0..ins {
+                w[r * ins + i] = params[off + i * ld + col + o];
+            }
+        }
+        w
+    };
+    let id = |o: usize| o;
+    // Inverse of rope_pair: Hugging Face index m < hd/2 is engine 2m, m + hd/2 is engine 2m + 1.
+    let unpair = |m: usize| if m < hd / 2 { 2 * m } else { 2 * (m - hd / 2) + 1 };
+    let per_head = |r: usize| (r / hd) * hd + unpair(r % hd);
+    for l in 0..qc.num_hidden_layers {
+        let lo = layout.real_layers[l];
+        let pre = format!("model.layers.{l}.");
+        let (qo, ko) = (lo.q_norm.ok_or("no q norm")?, lo.k_norm.ok_or("no k norm")?);
+        tensors.push((format!("{pre}input_layernorm.weight"), vec![d], params[lo.attention_norm..lo.attention_norm + d].to_vec()));
+        tensors.push((format!("{pre}self_attn.q_proj.weight"), vec![qd, d], take(lo.wqkv, n, 0, qd, d, &per_head)));
+        tensors.push((format!("{pre}self_attn.k_proj.weight"), vec![kvd, d], take(lo.wqkv, n, qd, kvd, d, &per_head)));
+        tensors.push((format!("{pre}self_attn.v_proj.weight"), vec![kvd, d], take(lo.wqkv, n, qd + kvd, kvd, d, &id)));
+        tensors.push((format!("{pre}self_attn.q_norm.weight"), vec![hd], (0..hd).map(|m| params[qo + unpair(m)]).collect()));
+        tensors.push((format!("{pre}self_attn.k_norm.weight"), vec![hd], (0..hd).map(|m| params[ko + unpair(m)]).collect()));
+        tensors.push((format!("{pre}self_attn.o_proj.weight"), vec![d, qd], take(lo.wo, d, 0, d, qd, &id)));
+        tensors.push((format!("{pre}post_attention_layernorm.weight"), vec![d], params[lo.ffn_norm..lo.ffn_norm + d].to_vec()));
+        tensors.push((format!("{pre}mlp.gate_proj.weight"), vec![f, d], take(lo.w1, 2 * f, 0, f, d, &id)));
+        tensors.push((format!("{pre}mlp.up_proj.weight"), vec![f, d], take(lo.w1, 2 * f, f, f, d, &id)));
+        tensors.push((format!("{pre}mlp.down_proj.weight"), vec![d, f], take(lo.w2, d, 0, d, f, &id)));
+    }
+    tensors.push(("model.norm.weight".into(), vec![d], params[layout.real_final_gamma..layout.real_final_gamma + d].to_vec()));
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    write_safetensors(&out.join("model.safetensors"), &tensors)?;
+    for name in ["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json", "LICENSE"] {
+        if original.join(name).exists() {
+            std::fs::copy(original.join(name), out.join(name)).map_err(|e| format!("{name}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes f32 tensors as a safetensors file.
+pub fn write_safetensors(path: &Path, tensors: &[(String, Vec<usize>, Vec<f32>)]) -> Result<(), String> {
+    use std::io::Write;
+    let mut header = serde_json::Map::new();
+    let mut offset = 0usize;
+    for (name, shape, values) in tensors {
+        assert_eq!(shape.iter().product::<usize>(), values.len(), "{name}");
+        header.insert(name.clone(), serde_json::json!({"dtype": "F32", "shape": shape, "data_offsets": [offset, offset + 4 * values.len()]}));
+        offset += 4 * values.len();
+    }
+    let mut header = serde_json::to_vec(&serde_json::Value::Object(header)).map_err(|e| e.to_string())?;
+    while header.len() % 8 != 0 {
+        header.push(b' ');
+    }
+    let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut w = std::io::BufWriter::new(file);
+    let io = |e: std::io::Error| e.to_string();
+    w.write_all(&(header.len() as u64).to_le_bytes()).map_err(io)?;
+    w.write_all(&header).map_err(io)?;
+    for (_, _, values) in tensors {
+        for v in values {
+            w.write_all(&v.to_le_bytes()).map_err(io)?;
+        }
+    }
+    w.flush().map_err(io)
 }
 
 /// The Qwen chat format for one user message, without thinking (`enable_thinking=False`).

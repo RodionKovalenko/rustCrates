@@ -69,6 +69,10 @@ pub const EMBEDDING_DIM_ORIGINAL: usize = 512;
 pub const NORM_EPSILON: f32 = 1e-8;
 pub const LEAKY_SLOPE: f32 = 0.01;
 
+fn is_zero_f32(v: &f32) -> bool {
+    *v == 0.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct EngineConfig {
     pub vocab_size: usize,
@@ -195,6 +199,15 @@ pub struct EngineConfig {
     pub pyramid_detail_correction: bool,
     #[serde(default)]
     pub real: bool,
+    /// Real model: key/value heads of grouped-query attention (0 = `heads`; `heads` must be a multiple).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub kv_heads: usize,
+    /// Real model: size of a head (0 = width / heads), e.g. 128 at width 1024 with 16 heads in Qwen3.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub head_size: usize,
+    /// Base of the rotary frequencies (0 = the default of `standard_rope`), e.g. 1e6 in Qwen3.
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub rope_base: f32,
     /// Tokenizer file the model was trained with (empty: the GPT-NeoX tokenizer of the project).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tokenizer: String,
@@ -204,7 +217,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         // New models: full attention over the sequence, complex values, plain residuals (checkpoints without these
         // fields keep the RM behaviour, see the serde defaults).
-        Self { vocab_size: 50282, width: 256, layers: 12, heads: 4, ffn_hidden: 1024, window: 512, seq_len: 512, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: BayesLayers::None, bayes_delta: false, pyramid_blocks: 0, factorized_head: false, torus_head: false, torus_frequent: 0, torus_first_scale: 0, dense_attention: false, pyramid_refine: 0, pyramid_detail_heads: 0, pyramid_gate: false, pyramid_detail_correction: false, real: false, tokenizer: String::new() }
+        Self { vocab_size: 50282, width: 256, layers: 12, heads: 4, ffn_hidden: 1024, window: 512, seq_len: 512, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: BayesLayers::None, bayes_delta: false, pyramid_blocks: 0, factorized_head: false, torus_head: false, torus_frequent: 0, torus_first_scale: 0, dense_attention: false, pyramid_refine: 0, pyramid_detail_heads: 0, pyramid_gate: false, pyramid_detail_correction: false, real: false, kv_heads: 0, head_size: 0, rope_base: 0.0, tokenizer: String::new() }
     }
 }
 
@@ -218,6 +231,9 @@ impl EngineConfig {
     }
 
     pub fn rope(&self) -> Rope {
+        if self.rope_base > 0.0 {
+            return Rope { base: self.rope_base, clamp: false };
+        }
         if self.standard_rope { Rope { base: 10000.0, clamp: false } } else { Rope { base: super::ROPE_BASE as f32, clamp: true } }
     }
 
@@ -409,6 +425,8 @@ impl EngineConfig {
             "bayes-noattn" => Some(Self { bayes_layers: BayesLayers::NoAttention, factorized_head: true, ..Self::preset("herm-wo-all").unwrap() }),
             // Real transformer with about the parameters of the complex model (21 M in the layers, 63 M in total).
             "real" => Some(Self { width: 384, heads: 6, ffn_hidden: 1024, complex_values: false, real: true, ..Self::default() }),
+            // Shape of Qwen3-0.6B (`qwen_import` sets the sizes of the imported model; engine-gpu-check uses the flags).
+            "qwen3" => Some(Self { vocab_size: 151936, width: 1024, layers: 28, heads: 16, kv_heads: 8, head_size: 128, ffn_hidden: 3072, complex_values: false, real: true, qk_norm: true, tied_head: true, rope_base: 1e6, ..Self::default() }),
             _ => None,
         }
     }
@@ -419,7 +437,12 @@ impl EngineConfig {
     }
 
     pub fn head_dim(&self) -> usize {
-        self.width / self.heads
+        if self.head_size > 0 { self.head_size } else { self.width / self.heads }
+    }
+
+    /// Key/value heads (grouped-query attention of the real model; `heads` otherwise).
+    pub fn kv_head_count(&self) -> usize {
+        if self.kv_heads > 0 { self.kv_heads } else { self.heads }
     }
 
     pub fn wavelet_levels(&self) -> i32 {

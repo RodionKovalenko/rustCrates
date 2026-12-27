@@ -16,7 +16,9 @@ pub fn small_config(c: &EngineConfig) -> EngineConfig {
     let (window, pyramid_blocks) = if c.pyramid_blocks > 0 { (4, 2) } else { (c.window.min(32), 0) };
     // Hybrid torus: keep frequent tokens and torus places both present in the small vocabulary.
     let torus_frequent = c.torus_frequent.min(64);
-    EngineConfig { vocab_size: 300, width, heads: 4, ffn_hidden, seq_len: 32, window, pyramid_blocks, layers, torus_frequent, ..c.clone() }
+    // Grouped-query attention and a free head size (Qwen3): 4 query heads on 2 key/value heads of 16.
+    let (kv_heads, head_size) = (if c.kv_heads > 0 { 2 } else { 0 }, if c.head_size > 0 { 16 } else { 0 });
+    EngineConfig { vocab_size: 300, width, heads: 4, kv_heads, head_size, ffn_hidden, seq_len: 32, window, pyramid_blocks, layers, torus_frequent, ..c.clone() }
 }
 
 /// Pyramid attention at the head size of the trained models (head_dim 64): a longer sequence of odd length, so that

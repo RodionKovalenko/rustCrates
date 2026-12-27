@@ -1523,3 +1523,20 @@ Nachtrag 12q: Qwen3 in der Engine (Weg 1: offenes Modell, Apache 2.0)
         unbrauchbar; Rust-Ownership-Fehler falsch erklärt; Stimmungsanalyse holprig; Kriegsende falsch.
   1.7B: Zusammenfassung brauchbar; EN->DE korrekt; Korrektur halb (Freund, spannend ja, "habe ... gegangen" nein);
         Code-Fehler nicht gefunden; Analyse richtig, aber holpriges Deutsch; Kriegsende falsch.
+
+Nachtrag 12r: Qwen3 im Trainingsmodus der Engine (reelles Modell, CPU und GPU)
+- Das reelle Modell (model/real.rs) kann jetzt die Qwen3-Architektur: gruppierte Attention (kv_heads), freie
+  Kopfgröße (head_size), RMS-Norm pro Kopf auf Q und K mit gemeinsamem Gamma (qk_norm), gebundener Kopf ohne Bias
+  (tied_head; Einbettung als eine vocab x W-Matrix, gelesen mit verdoppelten Token-IDs), RoPE-Basis (rope_base).
+  Q, K, V kommen aus Spaltenblöcken von Wqkv (W x (Q + 2 KV)); GQA über gestridete Batch-GEMMs (Stride 0 für K/V),
+  dK/dV pro Kopf akkumuliert. Alte reelle Checkpoints (ungebunden, ohne die neuen Felder) bleiben gültig.
+- RoPE: die Engine dreht Paare (2m, 2m+1), Hugging Face (m, m+hd/2); beim Import werden die Q/K-Spalten und
+  Norm-Gammas je Kopf umsortiert (Scores unverändert), beim Export zurück.
+- Befehle: qwen-import <hf dir> <prefix> [seq_len], qwen-export <prefix> <hf dir> <out>, qwen-engine-check.
+- Qwen3-0.6B: 596.0 M Parameter. Engine (CPU) gegen Referenz: Logits-Abweichung < 1e-4, Top-1 13/13,
+  Trainings-Loss 3.14218 = Referenz 3.14218. Export -> safetensors bitgenau gleich dem Original.
+- Gradienten-Tests (finite Differenzen) für GQA 2:1 und 4:1, QK-Norm, gebundenen Kopf, Kopfgröße != W/heads;
+  Preset "qwen3" in engine-gpu-check (klein: 4 Köpfe auf 2 KV-Köpfe der Größe 16). Alle 41 Engine-Tests grün.
+- Speicher-Schätzung T4 (volles Feintuning 0.6B, f32 + AdamW): Parameter, Gradienten, Momente 9.6 GB;
+  Aktivierungen ~2.5 MB pro Token + 0.47 GB Attention-Wahrscheinlichkeiten pro Sequenz (512) -> Batch 2 x 512
+  passt knapp (~14 GB). Noch nicht auf der GPU gemessen.

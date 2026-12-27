@@ -61,6 +61,13 @@ Own GPU engine (hand-written backward pass; on a GPU build with --features gpu-e
                                                      Qwen3 checkpoint of Hugging Face (config.json, model.safetensors,
                                                      tokenizer.json) on the CPU: answer a chat message (--raw: continue
                                                      the text); greedy, key/value cache
+  qwen-import <model dir> <checkpoint prefix> [seq_len]
+                                                     Qwen3 checkpoint -> engine checkpoint (real model with GQA,
+                                                     QK norm, tied head) for training and fine-tuning
+  qwen-export <checkpoint prefix> <original dir> <out dir>
+                                                     engine checkpoint -> Hugging Face folder (f32 safetensors)
+  qwen-engine-check <checkpoint prefix> <reference dir>
+                                                     logits of the engine model (CPU) against the reference
   qwen-check <model dir> <reference dir> [f32|int8]  logits against logits.bin / ref.json of the reference
   engine-qa <context file> <question>               answer a question about a text with STORAGE/engine_qa
                                                        (no data needed; default: 4 f16 5)
@@ -121,6 +128,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("engine-qa") => engine_qa_command(&args)?,
         Some("qwen-check") => qwen_check_command(&args)?,
         Some("qwen-generate") => qwen_generate_command(&args)?,
+        Some("qwen-import") => qwen_import_command(&args)?,
+        Some("qwen-export") => qwen_export_command(&args)?,
+        Some("qwen-engine-check") => qwen_engine_check_command(&args)?,
         #[cfg(feature = "candle")]
         Some("lm-generate") => lm_generate_command(&args)?,
         Some("predict") => predict(ModelKind::Rm, &args)?,
@@ -711,6 +721,74 @@ fn qwen_check_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>>
         let scale = expected.iter().fold(0f32, |m, x| m.max(x.abs()));
         println!("{name}: largest logit difference {worst:.4} (logits up to {scale:.1}), same top-1 token at {same} of {} positions", ids.len());
     }
+    Ok(())
+}
+
+/// qwen-import <model dir> <checkpoint prefix> [seq_len]
+fn qwen_import_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use neural_networks::neural_networks::gpu_engine::{cpu::CpuBackend, model::Model, qwen, train::{save_checkpoint, EngineTrainState}};
+    let usage = "usage: qwen-import <model dir> <checkpoint prefix> [seq_len]";
+    let dir = std::path::Path::new(args.get(2).ok_or(usage)?);
+    let prefix = std::path::Path::new(args.get(3).ok_or(usage)?);
+    let seq_len: usize = args.get(4).map(|s| s.parse()).transpose()?.unwrap_or(512);
+    let (config, params) = qwen::import(dir, seq_len)?;
+    println!("{} parameters, {} layers, width {}, {} heads / {} kv heads of {}, seq_len {seq_len}", params.len(), config.layers, config.width, config.heads, config.kv_heads, config.head_size);
+    let model = Model::from_parameters(CpuBackend, config, &params);
+    drop(params);
+    save_checkpoint(&model, prefix, None, &EngineTrainState::default())?;
+    println!("written {}.params / .json", prefix.display());
+    Ok(())
+}
+
+/// qwen-export <checkpoint prefix> <original dir> <out dir>
+fn qwen_export_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use neural_networks::neural_networks::gpu_engine::{qwen, train::load_checkpoint};
+    let usage = "usage: qwen-export <checkpoint prefix> <original dir> <out dir>";
+    let (config, params, _, state) = load_checkpoint(std::path::Path::new(args.get(2).ok_or(usage)?))?;
+    let out = std::path::Path::new(args.get(4).ok_or(usage)?);
+    qwen::export(&config, &params, std::path::Path::new(args.get(3).ok_or(usage)?), out)?;
+    println!("step {}: written {}", state.step, out.display());
+    Ok(())
+}
+
+/// qwen-engine-check <checkpoint prefix> <reference dir>: the engine's real model on the CPU against the reference.
+fn qwen_engine_check_command(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use neural_networks::neural_networks::gpu_engine::{cpu::CpuBackend, model::Model, train::load_checkpoint};
+    let usage = "usage: qwen-engine-check <checkpoint prefix> <reference dir>";
+    let (config, params, _, _) = load_checkpoint(std::path::Path::new(args.get(2).ok_or(usage)?))?;
+    let reference = std::path::Path::new(args.get(3).ok_or(usage)?);
+    let r: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(reference.join("ref.json"))?)?;
+    let ids: Vec<u32> = r["ids"].as_array().ok_or("ref.json: ids")?.iter().map(|v| v.as_u64().unwrap_or(0) as u32).collect();
+    let bytes = std::fs::read(reference.join("logits.bin"))?;
+    let expected: Vec<f32> = bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    let v = config.vocab_size;
+    let mut model = Model::from_parameters(CpuBackend, config, &params);
+    drop(params);
+    // Training pass: the loss of the reference's own next tokens equals the cross-entropy of its logits.
+    let started = std::time::Instant::now();
+    let (mut worst, mut same, mut ref_loss) = (0.0f32, 0, 0.0f64);
+    for p in 0..ids.len() {
+        let got = model.next_token_logits(&ids[..=p]);
+        let want = &expected[p * v..(p + 1) * v];
+        worst = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(worst, f32::max);
+        let arg = |x: &[f32]| x.iter().enumerate().fold((0, f32::NEG_INFINITY), |m, (i, &y)| if y > m.1 { (i, y) } else { m }).0;
+        same += (arg(&got) == arg(want)) as usize;
+        if p + 1 < ids.len() {
+            let max = want.iter().fold(f32::NEG_INFINITY, |m, x| m.max(*x)) as f64;
+            let lse = want.iter().map(|x| (*x as f64 - max).exp()).sum::<f64>().ln() + max;
+            ref_loss += lse - want[ids[p + 1] as usize] as f64;
+        }
+    }
+    println!("{} positions in {:.1} s: largest logit difference {worst:.4}, same top-1 token at {same}", ids.len(), started.elapsed().as_secs_f64());
+    let t = ids.len() - 1;
+    let full = model.config.seq_len;
+    model.config.seq_len = t;
+    let mut inputs = ids[..t].to_vec();
+    inputs.extend_from_slice(&ids[1..]);
+    let (inp, tgt) = inputs.split_at(t);
+    let loss = model.forward_backward_targets(inp, tgt, false, 1.0);
+    model.config.seq_len = full;
+    println!("training loss {loss:.5} vs reference {:.5}", ref_loss / t as f64);
     Ok(())
 }
 
