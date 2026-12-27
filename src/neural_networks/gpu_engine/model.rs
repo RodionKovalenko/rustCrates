@@ -400,6 +400,10 @@ impl EngineConfig {
             // Round 8: attention, wavelet mixer and Bayes recurrence in turn (4 layers each); with a local attention
             // window of 64 positions (the sharp heads of the distillation diagnosis attend within ~5-35 positions).
             "bayes-triple" => Some(Self { bayes_layers: BayesLayers::Triple, ..Self::preset("herm-wo-all").unwrap() }),
+            // Student of a Qwen3 teacher (distillation): bayes-triple with twice the layers (the wavelet mixer needs a width of
+            // 512 / 2^k) and the Qwen3 vocabulary
+            // (151936 rows; the tokenizer comes from the shards / the teacher).
+            "bayes-triple-qwen" => Some(Self { vocab_size: 151936, layers: 24, window: 512, seq_len: 512, ..Self::preset("bayes-triple").unwrap() }),
             // Round 10: the Bayes layers of bayes-triple with the delta rule (overwrite instead of sum).
             "bayes-triple-delta" => Some(Self { bayes_delta: true, ..Self::preset("bayes-triple").unwrap() }),
             // Round 11: bayes-triple with pyramid attention (64 tokens exact, then 32 blocks per level).
@@ -1160,6 +1164,11 @@ pub struct Model<B: Backend> {
     pub recompute_ffn: bool,
     /// Weights of the cached decoding in f16 or int8 (model/decode.rs, `set_decode_precision`); None: f32 params.
     decode_weights: Option<Box<decode::QuantizedWeights>>,
+    /// Knowledge distillation: a teacher (real model, e.g. imported Qwen3, same vocabulary) whose next-token
+    /// distribution q the training passes also fit: loss alpha CE + (1 - alpha) KL(q || p) (tied head only).
+    /// Validation (`backward` false) stays the plain cross-entropy. Not part of the saved configuration.
+    pub teacher: Option<Box<Model<B>>>,
+    pub teacher_alpha: f32,
 }
 
 impl<B: Backend> Model<B> {
@@ -1192,7 +1201,7 @@ impl<B: Backend> Model<B> {
             .collect();
         let largest = layout.layers.iter().flat_map(Self::block_weights).map(|c| 4 * c.k * c.n).max().unwrap_or(1);
         let block_grad = backend.zeros(largest);
-        let mut model = Self { config, layout, backend, params, grads, blocks, block_grad, workspace: None, real_ws: None, distill: false, recompute_ffn: false, decode_weights: None };
+        let mut model = Self { config, layout, backend, params, grads, blocks, block_grad, workspace: None, real_ws: None, distill: false, recompute_ffn: false, decode_weights: None, teacher: None, teacher_alpha: 0.5 };
         model.refresh_blocks();
         model
     }
@@ -1424,6 +1433,15 @@ impl<B: Backend> Model<B> {
             }
             ids.map(|v| self.backend.upload_ids(&v))
         });
+        if backward {
+            if let Some(teacher) = self.teacher.as_mut() {
+                assert!(self.config.tied_head && !self.config.torus_head && !self.config.factorized_head, "distillation from a teacher needs the tied full-softmax head");
+                assert_eq!(teacher.config.vocab_size, self.config.vocab_size, "teacher and student need the same vocabulary");
+                teacher.config.seq_len = t;
+                teacher.config.window = teacher.config.window.max(t);
+                teacher.teacher_forward(inputs);
+            }
+        }
         let inputs = self.backend.upload_ids(inputs);
         let targets = self.backend.upload_ids(targets);
         let mut ws = self.workspace(batch);
@@ -1997,7 +2015,13 @@ impl<B: Backend> Model<B> {
                 b.gemm(&g, x, &self.params, &mut ws.logits);
             }
             b.add_row_vector(&mut ws.logits, len, v, &self.params, l.head_bias);
-            loss += b.cross_entropy(&mut ws.logits, len, v, targets, start, scale);
+            loss += match (backward, self.teacher.as_mut()) {
+                (true, Some(teacher)) => {
+                    let q = teacher.teacher_logits(start, len);
+                    b.distill_cross_entropy(&mut ws.logits, q, len, v, targets, start, scale, self.teacher_alpha)
+                }
+                _ => b.cross_entropy(&mut ws.logits, len, v, targets, start, scale),
+            };
             if backward {
                 b.column_sums(&ws.logits, len, v, &mut self.grads, l.head_bias);
                 for (part, table) in [(0, l.embedding_re), (1, l.embedding_im)] {

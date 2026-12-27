@@ -448,6 +448,39 @@ extern "C" __global__ void cross_entropy(float* logits, i64 vocab, const unsigne
     }
 }
 
+// Distillation: logits <- scale (p - alpha onehot - (1 - alpha) q), p = softmax(logits), q = softmax(teacher);
+// row_loss = cross-entropy of the target under p.
+extern "C" __global__ void distill_cross_entropy(float* logits, const float* teacher, i64 vocab, const unsigned int* targets, i64 t_off, float scale, float alpha, float* row_loss) {
+    __shared__ float shared[32];
+    i64 r = blockIdx.x;
+    float* l = logits + r * vocab;
+    const float* tl = teacher + r * vocab;
+    unsigned int raw_target = targets[t_off + r];
+    if (raw_target == 0xFFFFFFFFu) {
+        for (i64 j = threadIdx.x; j < vocab; j += blockDim.x) l[j] = 0.0f;
+        if (threadIdx.x == 0) row_loss[r] = 0.0f;
+        return;
+    }
+    i64 target = raw_target;
+    float m = NEG_INF, tm = NEG_INF;
+    for (i64 j = threadIdx.x; j < vocab; j += blockDim.x) { m = fmaxf(m, l[j]); tm = fmaxf(tm, tl[j]); }
+    m = block_max(m, shared);
+    tm = block_max(tm, shared);
+    float sum = 0.0f, tsum = 0.0f;
+    for (i64 j = threadIdx.x; j < vocab; j += blockDim.x) { sum += expf(l[j] - m); tsum += expf(tl[j] - tm); }
+    sum = block_sum(sum, shared);
+    tsum = block_sum(tsum, shared);
+    float target_logit = l[target];
+    __syncthreads();
+    float inv = 1.0f / sum, tinv = (1.0f - alpha) / tsum;
+    for (i64 j = threadIdx.x; j < vocab; j += blockDim.x) l[j] = (expf(l[j] - m) * inv - expf(tl[j] - tm) * tinv) * scale;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        l[target] -= alpha * scale;
+        row_loss[r] = logf(sum) - (target_logit - m);
+    }
+}
+
 extern "C" __global__ void embed(const float* params, i64 re_off, i64 im_off, const unsigned int* ids, i64 ids_off, i64 rows, i64 w, float* out) {
     GRID_STRIDE(idx, rows * w) {
         i64 r = idx / w, j = idx % w;

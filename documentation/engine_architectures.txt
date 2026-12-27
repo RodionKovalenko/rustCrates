@@ -1540,3 +1540,25 @@ Nachtrag 12r: Qwen3 im Trainingsmodus der Engine (reelles Modell, CPU und GPU)
 - Speicher-Schätzung T4 (volles Feintuning 0.6B, f32 + AdamW): Parameter, Gradienten, Momente 9.6 GB;
   Aktivierungen ~2.5 MB pro Token + 0.47 GB Attention-Wahrscheinlichkeiten pro Sequenz (512) -> Batch 2 x 512
   passt knapp (~14 GB). Noch nicht auf der GPU gemessen.
+
+Nachtrag 12s: Destillation Qwen3-0.6B -> bayes-triple (vorbereitet)
+- Ziel: unsere Architektur (Attention, Wavelet, Bayes, komplex) lernt von Qwen3 statt nur aus rohem Text.
+- Loss (Training): alpha CE(nächstes Token) + (1 - alpha) KL(q_Lehrer || p_Schüler) über das volle Vokabular,
+  Gradient scale (p - alpha onehot - (1 - alpha) q); Kernel distill_cross_entropy (CPU + CUDA). Validierung bleibt
+  reine CE (vergleichbar mit dem Lehrer-Loss auf denselben Fenstern).
+- Lehrer: importiertes Qwen3 (reelles Modell) als `Model::teacher` des Schülers, auf einem Geschwister-Backend
+  desselben CUDA-Streams (`Backend::sibling`), ohne Gradienten und mit EINEM Satz Layer-Puffer für alle 28 Layers
+  (teacher_forward / teacher_logits; ~90 KB statt 2.5 MB Aktivierungen pro Token). Die Lehrer-Logits werden
+  chunkweise (HEAD_CHUNK Zeilen) direkt vor dem Schüler-Kopf berechnet; nur der gebundene Kopf wird unterstützt.
+- Schüler: Preset bayes-triple-qwen = bayes-triple mit 24 Layers (Breite 256; der Wavelet-Mixer braucht 512/2^k),
+  Qwen3-Vokabular 151936: 128.7 M Parameter (50.7 M in den Layers, 78 M Einbettung/Kopf).
+- Daten: prepare_pretrain.py --tokenizer <qwen tokenizer.json> --eos "<|endoftext|>" schreibt uint32-Shards
+  (meta.json dtype uint32); read_shard liest u16 oder u32.
+- Training: env TEACHER=<engine checkpoint>, TEACHER_ALPHA (0.5); der Lehrer-Validierungs-Loss wird am Anfang
+  ausgegeben. engine-gpu-check mit gesetztem TEACHER prüft zusätzlich die Destillation (kleiner Schüler + kleiner
+  Qwen-förmiger Lehrer, GPU gegen CPU).
+- Tests: Loss-Gradient gegen finite Differenzen; alpha 1 = Gradienten ohne Lehrer; Lehrer-Vorwärtslauf mit geteilten
+  Puffern = voller Vorwärtslauf. CPU-Ende-zu-Ende (3 Schritte, 512 Tokens): Lehrer-Validierungs-Loss 2.72 auf den
+  Test-Shards; der neue Schüler startet bei ~26 (wie bayes-triple mit 50k Vokabular: 25.1; große Anfangs-Logits).
+- Notebook kaggle/distill_qwen_engine.ipynb: Qwen3 laden + importieren, Wikipedia-Teile 0-3 mit Qwen-Tokenizer,
+  GPU-Check, Training (Batch 16 x 512, LR 6e-4, 36k Schritte über ~3 Läufe), GPU-Speicher alle 5 Minuten im Log.

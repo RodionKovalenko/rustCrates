@@ -1,7 +1,8 @@
 """Pretraining data: German Wikipedia (wikimedia/wikipedia, 20231101.de on Hugging Face) as token shards.
 
-Downloads the Parquet parts, tokenizes every article with the project tokenizer and writes the token ids as
-little-endian uint16 shard files (the vocabulary has < 65536 tokens):
+Downloads the Parquet parts, tokenizes every article with the project tokenizer (or --tokenizer, e.g. the Qwen3
+tokenizer for distillation from Qwen3) and writes the token ids as little-endian uint16 shard files, or uint32 for
+vocabularies of more than 65536 tokens:
 
     <out>/train_00000.bin, train_00001.bin, ...   each about --shard-tokens tokens
     <out>/val_00000.bin                           held-out articles (--val-articles)
@@ -12,6 +13,7 @@ Nothing is committed to git: on Kaggle the shards land in the notebook output an
 
     python kaggle/prepare_pretrain.py --out /kaggle/working/pretrain --parts 0-7
     python kaggle/prepare_pretrain.py --out data/pretrain --parquet local_file.parquet   # local test
+    python kaggle/prepare_pretrain.py --out /kaggle/working/pretrain_qwen --parts 0-3 --tokenizer qwen/tokenizer.json --eos "<|endoftext|>"
 """
 import argparse
 import json
@@ -56,12 +58,12 @@ def download(part, directory):
 
 
 class ShardWriter:
-    def __init__(self, out, prefix, shard_tokens):
-        self.out, self.prefix, self.shard_tokens = out, prefix, shard_tokens
+    def __init__(self, out, prefix, shard_tokens, dtype):
+        self.out, self.prefix, self.shard_tokens, self.dtype = out, prefix, shard_tokens, dtype
         self.buffer, self.buffered, self.index, self.total, self.files = [], 0, 0, 0, []
 
     def add(self, ids):
-        self.buffer.append(np.asarray(ids, dtype=np.uint16))
+        self.buffer.append(np.asarray(ids, dtype=self.dtype))
         self.buffered += len(ids)
         if self.buffered >= self.shard_tokens:
             self.flush()
@@ -70,7 +72,7 @@ class ShardWriter:
         if not self.buffered:
             return
         name = f"{self.prefix}_{self.index:05d}.bin"
-        np.concatenate(self.buffer).astype("<u2").tofile(os.path.join(self.out, name))
+        np.concatenate(self.buffer).astype("<u4" if self.dtype == np.uint32 else "<u2").tofile(os.path.join(self.out, name))
         self.files.append({"file": name, "tokens": self.buffered})
         self.total += self.buffered
         print(f"  wrote {name}: {self.buffered / 1e6:.1f} M tokens", flush=True)
@@ -83,16 +85,19 @@ def main():
     parser.add_argument("--parts", default="0", help="Wikipedia parquet parts to use, e.g. '0-7' (20 parts, ~150 M tokens each)")
     parser.add_argument("--parquet", nargs="*", help="local parquet files instead of downloading --parts")
     parser.add_argument("--download-dir", default=None, help="where downloaded parquet files are kept (default: <out>/download)")
-    parser.add_argument("--shard-tokens", type=int, default=50_000_000, help="tokens per shard file (2 bytes each)")
+    parser.add_argument("--shard-tokens", type=int, default=50_000_000, help="tokens per shard file (2 or 4 bytes each)")
     parser.add_argument("--val-articles", type=int, default=2000, help="articles held out for validation")
     parser.add_argument("--batch", type=int, default=2000, help="articles tokenized per call")
     parser.add_argument("--tokenizer", default=TOKENIZER_PATH, help="tokenizers JSON (default: the GPT-NeoX tokenizer of the project)")
+    parser.add_argument("--eos", default=EOS, help="end-of-document token (Qwen3: <|endoftext|>)")
     args = parser.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
     tokenizer = Tokenizer.from_file(args.tokenizer)
-    eos = tokenizer.token_to_id(EOS)
-    assert eos is not None and tokenizer.get_vocab_size() <= 65536
+    eos = tokenizer.token_to_id(args.eos)
+    assert eos is not None, f"the tokenizer has no {args.eos}"
+    wide = tokenizer.get_vocab_size() > 65536
+    dtype = np.uint32 if wide else np.uint16
 
     if args.parquet:
         files = args.parquet
@@ -104,8 +109,8 @@ def main():
         files = [download(p, download_dir) for p in parts]
         sources = [DATASET_URL.format(p) for p in parts]
 
-    train = ShardWriter(args.out, "train", args.shard_tokens)
-    val = ShardWriter(args.out, "val", args.shard_tokens)
+    train = ShardWriter(args.out, "train", args.shard_tokens, dtype)
+    val = ShardWriter(args.out, "val", args.shard_tokens, dtype)
     rng = random.Random(42)
     articles, started = 0, time.time()
 
@@ -129,7 +134,7 @@ def main():
         "dataset": "wikimedia/wikipedia 20231101.de (CC BY-SA 4.0 / GFDL)",
         "sources": sources,
         "tokenizer": os.path.relpath(os.path.abspath(args.tokenizer), os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")),
-        "dtype": "uint16 little-endian",
+        "dtype": "uint32 little-endian" if wide else "uint16 little-endian",
         "eos_id": eos,
         "vocab_size": tokenizer.get_vocab_size(),
         "articles": articles,

@@ -1586,6 +1586,37 @@ impl Backend for CpuBackend {
             .sum()
     }
 
+    fn distill_cross_entropy(&self, logits: &mut Vec<f32>, teacher: &Vec<f32>, rows: usize, vocab: usize, targets: &Vec<u32>, t_off: usize, scale: f32, alpha: f32) -> f64 {
+        logits[..rows * vocab]
+            .par_chunks_mut(vocab)
+            .enumerate()
+            .map(|(r, l)| {
+                if targets[t_off + r] == IGNORE_TARGET {
+                    l.iter_mut().for_each(|v| *v = 0.0);
+                    return 0.0;
+                }
+                let target = targets[t_off + r] as usize;
+                let tl = &teacher[r * vocab..(r + 1) * vocab];
+                let max = l.iter().fold(f32::NEG_INFINITY, |m, v| m.max(*v));
+                let sum: f64 = l.iter().map(|v| ((*v - max) as f64).exp()).sum();
+                let tmax = tl.iter().fold(f32::NEG_INFINITY, |m, v| m.max(*v));
+                let tsum: f64 = tl.iter().map(|v| ((*v - tmax) as f64).exp()).sum();
+                let loss = sum.ln() - (l[target] - max) as f64;
+                for (v, t) in l.iter_mut().zip(tl) {
+                    let p = ((*v - max) as f64).exp() / sum;
+                    let q = ((*t - tmax) as f64).exp() / tsum;
+                    *v = ((p - (1.0 - alpha as f64) * q) as f32) * scale;
+                }
+                l[target] -= alpha * scale;
+                loss
+            })
+            .sum()
+    }
+
+    fn sibling(&self) -> Self {
+        CpuBackend
+    }
+
     fn embed(&self, params: &Vec<f32>, re_off: usize, im_off: usize, ids: &Vec<u32>, ids_off: usize, rows: usize, w: usize, out: &mut Vec<f32>) {
         out[..rows * 2 * w].par_chunks_mut(2 * w).enumerate().for_each(|(r, o)| {
             let id = ids[ids_off + r] as usize;

@@ -25,3 +25,4 @@
 /STORAGE/engine_lm.*
 /STORAGE/shards/
 __pycache__/
+src/neural_networks/tokenizers/qwen3_tokenizer.json

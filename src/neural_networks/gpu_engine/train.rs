@@ -1,5 +1,5 @@
 //! Pretraining with the engine on the token shards of `kaggle/prepare_pretrain.py` (`train_NNNNN.bin` /
-//! `val_NNNNN.bin`, little-endian u16 ids).
+//! `val_NNNNN.bin`, little-endian u16 ids, or u32 when meta.json says `uint32`, e.g. for the Qwen3 vocabulary).
 //!
 //! Every shard is cut into non-overlapping windows of `seq_len + 1` tokens, which are taken in a shuffled order
 //! (each window exactly once, then the next shard; the order depends on the shard and the pass over the data, so it
@@ -49,6 +49,11 @@ pub struct EngineTrainSettings {
     /// parameters are taken over, Hedgehog feature maps added, and only those are trained to reproduce the softmax
     /// weights of every attention layer (KL divergence); afterwards the checkpoint is fine-tuned with `resume`.
     pub distill_from: Option<PathBuf>,
+    /// Knowledge distillation (env TEACHER): checkpoint prefix of a real model with the vocabulary of the shards
+    /// (an imported Qwen3, `qwen-import`); the training loss becomes alpha CE + (1 - alpha) KL(teacher || model)
+    /// with alpha = env TEACHER_ALPHA (default 0.5). A new model takes the teacher's vocabulary size.
+    pub teacher: Option<PathBuf>,
+    pub teacher_alpha: f32,
 }
 
 impl EngineTrainSettings {
@@ -70,6 +75,8 @@ impl EngineTrainSettings {
             loss_scaling: false,
             config: EngineConfig::default(),
             distill_from: std::env::var("DISTILL_FROM").ok().filter(|p| !p.is_empty()).map(PathBuf::from),
+            teacher: std::env::var("TEACHER").ok().filter(|p| !p.is_empty()).map(PathBuf::from),
+            teacher_alpha: std::env::var("TEACHER_ALPHA").ok().and_then(|a| a.parse().ok()).unwrap_or(0.5),
         }
     }
 }
@@ -109,9 +116,20 @@ pub fn shard_files(dir: &Path, prefix: &str) -> std::io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-pub fn read_shard(path: &Path) -> std::io::Result<Vec<u16>> {
+/// Token ids of a shard: u16, or u32 when the meta.json next to it names a `uint32` dtype.
+pub fn read_shard(path: &Path) -> std::io::Result<Vec<u32>> {
+    let wide = path
+        .parent()
+        .and_then(|d| std::fs::read_to_string(d.join("meta.json")).ok())
+        .and_then(|m| serde_json::from_str::<serde_json::Value>(&m).ok())
+        .and_then(|m| m["dtype"].as_str().map(|d| d.starts_with("uint32")))
+        .unwrap_or(false);
     let bytes = std::fs::read(path)?;
-    Ok(bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect())
+    Ok(if wide {
+        bytes.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect()
+    } else {
+        bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]]) as u32).collect()
+    })
 }
 
 fn write_f32(path: &Path, values: &[f32]) -> std::io::Result<()> {
@@ -166,12 +184,12 @@ pub fn window_order(shard: usize, count: usize) -> Vec<usize> {
     order
 }
 
-fn windows(tokens: &[u16], starts: &[usize], len: usize) -> Vec<u32> {
-    starts.iter().flat_map(|&s| tokens[s..s + len].iter().map(|&t| t as u32)).collect()
+fn windows(tokens: &[u32], starts: &[usize], len: usize) -> Vec<u32> {
+    starts.iter().flat_map(|&s| tokens[s..s + len].iter().copied()).collect()
 }
 
 /// Prints the distillation diagnostics per attention layer and head on the first `count` validation windows.
-pub fn print_distill_report<B: Backend>(model: &mut Model<B>, val: &[u16], count: usize, label: &str) {
+pub fn print_distill_report<B: Backend>(model: &mut Model<B>, val: &[u32], count: usize, label: &str) {
     let len = model.config.seq_len + 1;
     let starts: Vec<usize> = (0..count.min(val.len() / len)).map(|i| i * len).collect();
     let stats = model.distill_report(&windows(val, &starts, len));
@@ -185,7 +203,7 @@ pub fn print_distill_report<B: Backend>(model: &mut Model<B>, val: &[u16], count
 }
 
 /// Mean loss over fixed, non-overlapping validation windows.
-pub fn validation_loss<B: Backend>(model: &mut Model<B>, val: &[u16], micro_batch: usize, windows_count: usize) -> f64 {
+pub fn validation_loss<B: Backend>(model: &mut Model<B>, val: &[u32], micro_batch: usize, windows_count: usize) -> f64 {
     let len = model.config.seq_len + 1;
     let n = windows_count.min(val.len() / len);
     assert!(n > 0, "validation shard shorter than one window");
@@ -201,7 +219,7 @@ pub fn validation_loss<B: Backend>(model: &mut Model<B>, val: &[u16], micro_batc
 /// Mean validation loss per position range: ranges [0, 256), [256, 512), [512, 1024), ... (doubling, the last ends
 /// at seq_len). Shows whether a model uses context beyond its attention window: positions far into the window can
 /// only profit from what lies further back. Positions outside a range are ignored targets (one forward per range).
-pub fn validation_by_position<B: Backend>(model: &mut Model<B>, val: &[u16], micro_batch: usize, windows_count: usize) -> Vec<(usize, usize, f64)> {
+pub fn validation_by_position<B: Backend>(model: &mut Model<B>, val: &[u32], micro_batch: usize, windows_count: usize) -> Vec<(usize, usize, f64)> {
     let t = model.config.seq_len;
     let len = t + 1;
     let n = windows_count.min(val.len() / len);
@@ -269,6 +287,14 @@ pub fn pretrain<B: Backend>(backend: B, settings: &EngineTrainSettings) -> Resul
                 config.vocab_size = vocab as usize;
             }
         }
+        // The teacher's vocabulary (Qwen3: 151936 rows, a little more than the tokenizer's 151669 tokens).
+        if let Some(teacher) = &settings.teacher {
+            let tc: EngineConfig = serde_json::from_str(&std::fs::read_to_string(file(teacher, ".json"))?)?;
+            config.vocab_size = tc.vocab_size;
+            if config.tokenizer.is_empty() {
+                config.tokenizer = tc.tokenizer.clone();
+            }
+        }
         println!("Creating a new model: {:?}", config);
         (Model::new(backend, config, 42), EngineTrainState::default(), None)
     };
@@ -284,6 +310,19 @@ pub fn pretrain<B: Backend>(backend: B, settings: &EngineTrainSettings) -> Resul
     };
     let (params_total, layer_params) = model.layout.parameter_counts();
     println!("{:.1} M parameters ({:.1} M in the transformer layers)", params_total as f64 / 1e6, layer_params as f64 / 1e6);
+    if let Some(teacher_path) = &settings.teacher {
+        let (tc, tp, _, ts) = load_checkpoint(teacher_path).map_err(|e| format!("teacher {}: {e}", teacher_path.display()))?;
+        if tc.vocab_size != model.config.vocab_size {
+            return Err(format!("teacher vocabulary {} differs from the model's {}", tc.vocab_size, model.config.vocab_size).into());
+        }
+        let mut teacher = Model::from_parameters(model.backend.sibling(), EngineConfig { seq_len: model.config.seq_len, window: model.config.seq_len.max(tc.window), ..tc }, &tp);
+        drop(tp);
+        // Reference: the teacher's own loss on the validation windows (one window per pass; frees its workspace).
+        let teacher_val = validation_loss(&mut teacher, &val, 1, settings.eval_batches.min(8) * settings.batch_size.min(4));
+        println!("Teacher {} (step {}): validation loss {teacher_val:.4}; distillation alpha {}", teacher_path.display(), ts.step, settings.teacher_alpha);
+        model.teacher = Some(Box::new(teacher));
+        model.teacher_alpha = settings.teacher_alpha;
+    }
 
     // Long sequences: recompute the FFN activations in the backward pass instead of keeping them for every layer
     // (RECOMPUTE_FFN=0/1 overrides; by default from 16384 tokens per micro-batch).

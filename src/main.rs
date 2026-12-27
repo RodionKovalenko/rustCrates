@@ -347,6 +347,10 @@ fn engine_gpu_check_command(args: &[String]) -> Result<(), Box<dyn std::error::E
     {
         let report = neural_networks::neural_networks::gpu_engine::check::gpu_check(&config, 1e-4, distill)?;
         println!("GPU check of {arch}{}: OK. {report}", if distill { " (distillation)" } else { "" });
+        if std::env::var("TEACHER").is_ok_and(|p| !p.is_empty()) {
+            let report = neural_networks::neural_networks::gpu_engine::check::teacher_check(&config, 1e-4)?;
+            println!("GPU check of {arch} with a teacher: OK. {report}");
+        }
         Ok(())
     }
     #[cfg(not(feature = "gpu-engine"))]

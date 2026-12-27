@@ -20,7 +20,7 @@ pub const KERNELS: &str = include_str!("kernels.cu");
 pub(crate) const KERNEL_NAMES: &[&str] = &[
     "fill", "copy", "axpy", "scale", "sum_squares", "to_half", "build_block", "fold_block_grad", "add_row_vector", "column_sums", "layer_norm",
     "layer_norm_backward", "rope_to_heads", "rope_from_heads", "softmax_window", "softmax_window_backward", "softmax_band", "normalize_window", "normalize_window_backward", "attention_distill", "hedgehog_features", "hedgehog_features_backward", "attention_residual", "real_part_scaled",
-    "gated", "gated_backward", "leaky_residual", "leaky_residual_backward", "cross_entropy", "embed", "embed_backward", "adamw",
+    "gated", "gated_backward", "leaky_residual", "leaky_residual_backward", "cross_entropy", "distill_cross_entropy", "embed", "embed_backward", "adamw",
     "rms_norm", "rms_norm_backward", "swiglu", "swiglu_backward", "rope_rows", "wavelet_conv", "wavelet_conv_backward_input", "wavelet_conv_backward_taps",
     "wavelet_conv_backward_gates", "head_norm", "head_norm_backward", "phase_rotate", "bayes_fwd_local", "bayes_fwd_carry", "bayes_fwd_start", "bayes_bwd_local", "bayes_bwd_carry", "bayes_bwd_chunks", "bayes_delta_fwd", "bayes_delta_bwd", "pyramid_build_level", "pyramid_build_level_backward", "pyramid_tile_fwd", "pyramid_tile_bwd",
     "group_member_logits", "group_member_dx", "group_member_grads",
@@ -586,6 +586,23 @@ impl Backend for CudaBackend {
         let mut losses = vec![0.0f32; rows];
         self.stream.memcpy_dtoh(&scratch.floats.slice(0..rows), &mut losses).expect("download losses");
         losses.iter().map(|l| *l as f64).sum()
+    }
+
+    fn distill_cross_entropy(&self, logits: &mut CudaSlice<f32>, teacher: &CudaSlice<f32>, rows: usize, vocab: usize, targets: &CudaSlice<u32>, t_off: usize, scale: f32, alpha: f32) -> f64 {
+        let mut scratch = self.scratch.borrow_mut();
+        self.ensure(&mut scratch.floats, rows);
+        let (v, t) = (vocab as i64, t_off as i64);
+        unsafe { self.stream.launch_builder(self.f("distill_cross_entropy")).arg(logits).arg(teacher).arg(&v).arg(targets).arg(&t).arg(&scale).arg(&alpha).arg(&mut scratch.floats).launch(per_row(rows)) }.expect("distill_cross_entropy");
+        let mut losses = vec![0.0f32; rows];
+        self.stream.memcpy_dtoh(&scratch.floats.slice(0..rows), &mut losses).expect("download losses");
+        losses.iter().map(|l| *l as f64).sum()
+    }
+
+    fn sibling(&self) -> Self {
+        let blas = CudaBlas::new(self.stream.clone()).expect("cuBLAS init");
+        let alloc = |n: usize| self.stream.alloc_zeros(n).expect("scratch");
+        let scratch = Scratch { floats: alloc(1), halves_a: self.stream.alloc_zeros(1).expect("scratch"), halves_b: self.stream.alloc_zeros(1).expect("scratch"), partial: alloc(PARTIAL_BLOCKS as usize), flag: self.stream.alloc_zeros(1).expect("scratch") };
+        Self { stream: self.stream.clone(), blas, functions: self.functions.clone(), precision: self.precision, scratch: RefCell::new(scratch) }
     }
 
     fn embed(&self, params: &CudaSlice<f32>, re_off: usize, im_off: usize, ids: &CudaSlice<u32>, ids_off: usize, rows: usize, w: usize, out: &mut CudaSlice<f32>) {

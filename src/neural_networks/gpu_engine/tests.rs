@@ -978,7 +978,7 @@ fn distillation_keeps_the_teacher_trains_the_feature_maps_and_fine_tunes() {
         let params = super::model::transfer_parameters(&config, &teacher, &student_config, 42).unwrap();
         let mut m = Model::from_parameters(CpuBackend, student_config, &params);
         m.distill = true;
-        let val: Vec<u32> = super::train::read_shard(&dir.join("val_00000.bin")).unwrap().iter().map(|&v| v as u32).collect();
+        let val: Vec<u32> = super::train::read_shard(&dir.join("val_00000.bin")).unwrap();
         m.forward_backward(&val[..8 * 17], false, 1.0)
     };
     pretrain(CpuBackend, &settings).unwrap();
@@ -1269,7 +1269,7 @@ fn german_tokenizer_loads_in_rust_and_round_trips() {
 #[test]
 #[ignore]
 fn print_preset_parameter_counts() {
-    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "herm-wo-all-wav-hybrid2-qk-sel", "herm-wo-all-wav-hybrid-hh", "bayes-hybrid", "bayes-2attn", "bayes-noattn", "bayes-triple", "bayes-triple-local", "bayes-triple-delta", "bayes-triple-pyramid", "bayes-triple-pyramid-delta", "bayes-triple-pyramid-delta-torus", "bayes-triple-pyramid-delta-torus2", "bayes-triple-torus2", "bayes-triple-pyramid512", "real", "qwen3"] {
+    for name in ["rm", "rm-pos", "complex-v", "new", "herm", "wo", "herm-wo", "herm-wo-init", "herm-wo-rms", "herm-wo-tied", "herm-wo-all", "herm-wo-wav-hybrid", "herm-wo-wav-parallel", "herm-wo-all-wav-hybrid", "herm-wo-all-wav-hybrid-qknorm", "herm-wo-all-wav-hybrid-vphase", "herm-wo-all-wav-hybrid-selective", "herm-wo-all-wav-hybrid2", "herm-wo-all-wav-hybrid2-qk-sel", "herm-wo-all-wav-hybrid-hh", "bayes-hybrid", "bayes-2attn", "bayes-noattn", "bayes-triple", "bayes-triple-local", "bayes-triple-delta", "bayes-triple-pyramid", "bayes-triple-pyramid-delta", "bayes-triple-pyramid-delta-torus", "bayes-triple-pyramid-delta-torus2", "bayes-triple-torus2", "bayes-triple-pyramid512", "real", "qwen3", "bayes-triple-qwen"] {
         let (total, layers) = Layout::new(&EngineConfig::preset(name).unwrap()).parameter_counts();
         println!("PRESET {name}: {:.1} M total, {:.1} M in the layers", total as f64 / 1e6, layers as f64 / 1e6);
     }
@@ -1296,7 +1296,7 @@ fn gpu_check_models_have_workspaces_of_the_gpu_size() {
 fn validation_by_position_splits_the_validation_loss_into_doubling_ranges() {
     let config = EngineConfig { seq_len: 600, window: 64, ..tiny() };
     let mut model = Model::new(CpuBackend, config.clone(), 5);
-    let val: Vec<u16> = windows(&config, 3, 11).into_iter().map(|id| id as u16).collect();
+    let val: Vec<u32> = windows(&config, 3, 11);
     let ranges = super::train::validation_by_position(&mut model, &val, 2, 3);
     let bounds: Vec<(usize, usize)> = ranges.iter().map(|&(lo, hi, _)| (lo, hi)).collect();
     assert_eq!(bounds, vec![(0, 256), (256, 512), (512, 600)]);
@@ -1585,4 +1585,95 @@ fn qwen_shaped_real_model_has_correct_gradients() {
     check_architecture(base.clone());
     check_architecture(EngineConfig { kv_heads: 1, window: 3, ..base.clone() });
     check_architecture(EngineConfig { qk_norm: false, tied_head: false, kv_heads: 4, ..base.clone() });
+}
+
+/// The distillation loss alpha CE + (1 - alpha) KL(q || p): its gradient against finite differences.
+#[test]
+fn distillation_cross_entropy_has_the_gradient_of_its_loss() {
+    use super::backend::Backend;
+    let (rows, vocab, alpha) = (3usize, 7usize, 0.3f32);
+    let mut seed = 5u64;
+    let mut rand = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) as f32 / (1u64 << 31) as f32) * 4.0 - 2.0
+    };
+    let logits: Vec<f32> = (0..rows * vocab).map(|_| rand()).collect();
+    let teacher: Vec<f32> = (0..rows * vocab).map(|_| rand()).collect();
+    let targets = vec![2u32, super::backend::IGNORE_TARGET, 6];
+    let loss = |l: &[f32]| -> f64 {
+        let mut total = 0.0;
+        for r in 0..rows {
+            if targets[r] == super::backend::IGNORE_TARGET {
+                continue;
+            }
+            let lse = |x: &[f32]| { let m = x.iter().fold(f32::NEG_INFINITY, |a, b| a.max(*b)) as f64; x.iter().map(|v| (*v as f64 - m).exp()).sum::<f64>().ln() + m };
+            let (lr, tr) = (&l[r * vocab..(r + 1) * vocab], &teacher[r * vocab..(r + 1) * vocab]);
+            let (ls, lt) = (lse(lr), lse(tr));
+            let ce = ls - lr[targets[r] as usize] as f64;
+            let kl: f64 = (0..vocab).map(|j| { let q = (tr[j] as f64 - lt).exp(); q * ((tr[j] as f64 - lt) - (lr[j] as f64 - ls)) }).sum();
+            total += alpha as f64 * ce + (1.0 - alpha as f64) * kl;
+        }
+        total
+    };
+    let mut grad = logits.clone();
+    let ce = CpuBackend.distill_cross_entropy(&mut grad, &teacher, rows, vocab, &targets, 0, 1.0, alpha);
+    let mut plain = logits.clone();
+    assert!((ce - CpuBackend.cross_entropy(&mut plain, rows, vocab, &targets, 0, 1.0)).abs() < 1e-9, "returns the plain cross-entropy");
+    for i in 0..rows * vocab {
+        let h = 1e-3f32;
+        let (mut a, mut b) = (logits.clone(), logits.clone());
+        a[i] += h;
+        b[i] -= h;
+        let numeric = (loss(&a) - loss(&b)) / (2.0 * h as f64);
+        assert!((numeric - grad[i] as f64).abs() < 2e-3, "logit {i}: numeric {numeric} vs {}", grad[i]);
+    }
+}
+
+/// A bayes-triple student with a Qwen-shaped teacher: alpha 1 gives exactly the plain gradients, alpha 0.5 other
+/// ones, and validation (no backward) ignores the teacher.
+#[test]
+fn a_teacher_changes_only_the_training_gradients() {
+    use super::backend::Backend;
+    let student_config = EngineConfig { vocab_size: 40, width: 16, layers: 3, heads: 2, ffn_hidden: 24, window: 8, seq_len: 8, tied_head: true, ..EngineConfig::preset("bayes-triple").unwrap() };
+    let teacher_config = EngineConfig { vocab_size: 40, heads: 4, kv_heads: 2, head_size: 8, qk_norm: true, tied_head: true, rope_base: 1e6, ..real_tiny(8) };
+    let ids = windows(&student_config, 2, 3);
+    let run = |alpha: Option<f32>, backward: bool| -> (f64, Vec<f32>) {
+        let mut s = Model::new(CpuBackend, student_config.clone(), 4);
+        if let Some(alpha) = alpha {
+            s.teacher = Some(Box::new(Model::new(CpuBackend, teacher_config.clone(), 9)));
+            s.teacher_alpha = alpha;
+        }
+        s.zero_grads();
+        let loss = s.forward_backward(&ids, backward, 1.0);
+        (loss, CpuBackend.download(&s.grads))
+    };
+    let (plain_loss, plain) = run(None, true);
+    let (one_loss, one) = run(Some(1.0), true);
+    let (half_loss, half) = run(Some(0.5), true);
+    assert!((plain_loss - one_loss).abs() < 1e-9 && (plain_loss - half_loss).abs() < 1e-9, "the reported loss is the cross-entropy");
+    let diff = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    assert!(diff(&plain, &one) < 1e-6, "alpha 1 = no teacher");
+    assert!(diff(&plain, &half) > 1e-4, "the teacher changes the gradients");
+    assert_eq!(run(Some(0.5), false).0, run(None, false).0);
+}
+
+/// The teacher's forward pass with one set of layer buffers gives the logits of the full forward pass.
+#[test]
+fn teacher_forward_with_shared_buffers_matches_the_full_forward() {
+    use super::backend::Backend;
+    let config = EngineConfig { vocab_size: 40, heads: 4, kv_heads: 2, head_size: 8, qk_norm: true, tied_head: true, rope_base: 1e6, layers: 3, ..real_tiny(8) };
+    let mut model = Model::new(CpuBackend, config.clone(), 9);
+    let ids = windows(&config, 2, 4);
+    let inputs: Vec<u32> = ids.chunks(config.seq_len + 1).flat_map(|w| w[..config.seq_len].to_vec()).collect();
+    let rows = inputs.len();
+    model.teacher_forward(&inputs);
+    let shared = CpuBackend.download(model.teacher_logits(0, rows))[..rows * 40].to_vec();
+    for (r, chunk) in inputs.chunks(config.seq_len).enumerate() {
+        for p in 0..config.seq_len {
+            let full = model.next_token_logits(&chunk[..=p]);
+            let row = &shared[(r * config.seq_len + p) * 40..(r * config.seq_len + p + 1) * 40];
+            let diff = full.iter().zip(row).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(diff < 1e-4, "sequence {r} position {p}: {diff}");
+        }
+    }
 }

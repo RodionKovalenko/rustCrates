@@ -387,6 +387,17 @@ pub trait Backend {
     /// replaces the logits by `scale * (softmax - onehot)` (the gradient of `scale * loss`). Rows whose target is
     /// `IGNORE_TARGET` add no loss and get a zero gradient.
     fn cross_entropy(&self, logits: &mut Self::Buf, rows: usize, vocab: usize, targets: &Self::Ids, t_off: usize, scale: f32) -> f64;
+    /// Distillation loss against a teacher's logits `teacher` (rows x vocab, same layout): the gradient of
+    /// `scale * (alpha CE(target) + (1 - alpha) KL(q || p))` with p = softmax(logits), q = softmax(teacher), i.e.
+    /// `scale * (p - alpha onehot - (1 - alpha) q)`, replaces the logits. Returns the summed cross-entropy of the
+    /// targets (the language-model loss, comparable with `cross_entropy`). Ignored rows get a zero gradient.
+    #[allow(clippy::too_many_arguments)]
+    fn distill_cross_entropy(&self, logits: &mut Self::Buf, teacher: &Self::Buf, rows: usize, vocab: usize, targets: &Self::Ids, t_off: usize, scale: f32, alpha: f32) -> f64;
+    /// A second backend on the same device and stream (buffers of both can be mixed; the teacher of a distillation
+    /// runs on it).
+    fn sibling(&self) -> Self
+    where
+        Self: Sized;
 
     /// Embedding lookup: planar rows from the tables Er (`re_off`) and Ei (`im_off`), each `vocab x w`.
     #[allow(clippy::too_many_arguments)]

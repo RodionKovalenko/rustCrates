@@ -174,6 +174,8 @@ struct RealLayerActivations<B: Backend> {
 pub(crate) struct RealWorkspace<B: Backend> {
     rows: usize,
     batch: usize,
+    /// Forward only (teacher of a distillation): one set of layer buffers reused by every layer, no gradients.
+    inference: bool,
     layers: Vec<RealLayerActivations<B>>,
     final_x: B::Buf,
     xn: B::Buf,
@@ -200,10 +202,14 @@ pub(crate) struct RealWorkspace<B: Backend> {
 
 impl<B: Backend> Model<B> {
     fn real_workspace(&mut self, batch: usize) -> RealWorkspace<B> {
+        self.real_workspace_for(batch, false)
+    }
+
+    fn real_workspace_for(&mut self, batch: usize, inference: bool) -> RealWorkspace<B> {
         let rows = batch * self.config.seq_len;
         if let Some(ws) = self.real_ws.take() {
             // The attention probabilities depend on the sequence length, not only on the rows.
-            if ws.rows == rows && ws.batch == batch {
+            if ws.rows == rows && ws.batch == batch && ws.inference == inference {
                 return ws;
             }
         }
@@ -215,7 +221,9 @@ impl<B: Backend> Model<B> {
         let (w, f, t) = (c.width, c.ffn_hidden, c.seq_len);
         let z = |len: usize| b.zeros(len.max(1));
         let norm = c.qk_norm;
-        let layers = (0..c.layers)
+        // Gradient buffers only for training.
+        let g = |len: usize| if inference { b.zeros(1) } else { z(len) };
+        let layers = (0..if inference { 1 } else { c.layers })
             .map(|_| RealLayerActivations {
                 input: z(rows * w),
                 h1: z(rows * w),
@@ -239,6 +247,7 @@ impl<B: Backend> Model<B> {
         RealWorkspace {
             rows,
             batch,
+            inference,
             layers,
             final_x: z(rows * w),
             xn: z(rows * w),
@@ -247,19 +256,19 @@ impl<B: Backend> Model<B> {
             out: z(rows * w),
             q_tmp: z(rows * d.qd),
             k_tmp: z(rows * d.kvd),
-            d_xn: z(rows * w),
-            dx: z(rows * w),
-            dtmp: z(rows * w),
-            d_out: z(rows * w),
-            d_g: z(rows * f),
-            d_u: z(rows * 2 * f),
-            d_att: z(rows * d.qd),
-            d_probs: z(batch * d.heads * t * t),
-            d_q: z(rows * d.qd),
-            d_k: z(rows * d.kvd),
-            d_v: z(rows * d.kvd),
-            d_q_raw: z(rows * d.qd),
-            d_k_raw: z(rows * d.kvd),
+            d_xn: g(rows * w),
+            dx: g(rows * w),
+            dtmp: g(rows * w),
+            d_out: g(rows * w),
+            d_g: g(rows * f),
+            d_u: g(rows * 2 * f),
+            d_att: g(rows * d.qd),
+            d_probs: g(batch * d.heads * t * t),
+            d_q: g(rows * d.qd),
+            d_k: g(rows * d.kvd),
+            d_v: g(rows * d.kvd),
+            d_q_raw: g(rows * d.qd),
+            d_k_raw: g(rows * d.kvd),
         }
     }
 
@@ -280,9 +289,10 @@ impl<B: Backend> Model<B> {
         let rope = c.rope();
         let scale = 1.0 / ((hd as f64).sqrt() + 1e-12) as f32;
         b.embed(&self.params, l.embedding_re, l.embedding_im, ids, 0, rows, w / 2, &mut ws.layers[0].input);
+        let shared = ws.layers.len() == 1 && c.layers > 1;
         for i in 0..c.layers {
             let lo = l.real_layers[i];
-            let a = &mut ws.layers[i];
+            let a = &mut ws.layers[if shared { 0 } else { i }];
             b.rms_norm(&a.input, rows, w, RMS_EPSILON, &self.params, lo.attention_norm, &mut a.h1, &mut a.stats1);
             // Q, K and V from the column blocks of Wqkv; norm per head, then rotation.
             let (q_pre, k_pre) = if c.qk_norm { (&mut a.q_raw, &mut a.k_raw) } else { (&mut ws.q_tmp, &mut ws.k_tmp) };
@@ -315,6 +325,15 @@ impl<B: Backend> Model<B> {
             b.gemm(&Gemm::new(rows, 2 * f, w, false, false).offsets(0, lo.w1, 0), &a.h2, &self.params, &mut a.u);
             b.swiglu(&a.u, rows, f, &mut a.g);
             b.gemm(&Gemm::new(rows, w, f, false, false).offsets(0, lo.w2, 0), &a.g, &self.params, &mut ws.out);
+            if shared {
+                // One set of buffers: the layer output goes through final_x into the input of the same buffers.
+                b.copy(&a.mid, 0, &mut ws.final_x, 0, rows * w);
+                b.axpy(1.0, &ws.out, &mut ws.final_x, rows * w);
+                if i + 1 < c.layers {
+                    b.copy(&ws.final_x, 0, &mut ws.layers[0].input, 0, rows * w);
+                }
+                continue;
+            }
             let (head, tail) = ws.layers.split_at_mut(i + 1);
             let next = if i + 1 < c.layers { &mut tail[0].input } else { &mut ws.final_x };
             b.copy(&head[i].mid, 0, next, 0, rows * w);
@@ -472,6 +491,24 @@ impl<B: Backend> Model<B> {
         ws.d_xn = self.backend.upload(d_hidden);
         self.real_backward(&mut ws, &ids);
         self.real_ws = Some(ws);
+    }
+
+    /// Teacher of a distillation: forward pass of `inputs` (batch x seq_len ids) without gradients and with one set
+    /// of layer buffers; then `teacher_logits` gives the logits of row chunks.
+    pub fn teacher_forward(&mut self, inputs: &[u32]) {
+        assert!(self.config.real, "the teacher must be a real (imported Qwen3) model");
+        let ids = self.real_embedding_ids(inputs);
+        let mut ws = self.real_workspace_for(inputs.len() / self.config.seq_len, true);
+        self.real_forward(&mut ws, &ids);
+        self.real_ws = Some(ws);
+    }
+
+    /// Logits of rows `start .. start + len` (len <= HEAD_CHUNK) of the last `teacher_forward`.
+    pub fn teacher_logits(&mut self, start: usize, len: usize) -> &B::Buf {
+        let mut ws = self.real_ws.take().expect("teacher_logits needs a teacher_forward first");
+        self.real_logits(&mut ws, start, len);
+        self.real_ws = Some(ws);
+        &self.real_ws.as_ref().unwrap().logits
     }
 
     /// `ids` has `t` (<= seq_len) tokens; the logits at `position`.
