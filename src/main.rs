@@ -600,7 +600,8 @@ fn engine_generate_command(args: &[String]) -> Result<(), Box<dyn std::error::Er
         return Err("the text gives no tokens".into());
     }
     println!("model: step {}, best validation loss {:?}; temperature {}, top-k {}, penalty {}, seed {}", state.step, state.best_val_loss, settings.temperature, settings.top_k, settings.repetition_penalty, settings.seed);
-    let eos = token_id("<eos>");
+    // End of document: <eos> of the project tokenizers, <|endoftext|> of the Qwen3 tokenizer.
+    let eos = token_id("<eos>").or_else(|| token_id("<|endoftext|>"));
 
     fn run<B: Backend + 'static>(backend: B, config: neural_networks::neural_networks::gpu_engine::model::EngineConfig, params: &[f32], prompt: &[u32], text: &str, max_tokens: usize, eos: Option<u32>, settings: &SamplingSettings, precision: neural_networks::neural_networks::gpu_engine::model::decode::DecodePrecision) {
         let mut model = Model::from_parameters(backend, config, params);
