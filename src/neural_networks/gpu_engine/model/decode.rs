@@ -79,6 +79,8 @@ impl EngineConfig {
             Some("attention variant without a cached path (hedgehog, qk norm, value phase or ComplexToLinear scores)")
         } else if self.selective_mixer {
             Some("selective wavelet mixer")
+        } else if self.bayes_variant != super::BayesVariant::Sum {
+            Some("selective / Kalman Bayes layers")
         } else {
             None
         }

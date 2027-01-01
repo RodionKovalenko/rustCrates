@@ -44,6 +44,46 @@ pub enum WaveletMixer {
 /// Where the Bayes recurrence replaces the attention (`bayes_layers`). The Bayes layer: [θq | θk] = Re(h Wθ),
 /// [v | g] = h Wvg, φ = exp(iθ) (complex Fourier features), S_t = λ ⊙ S_{t-1} + φk_t ⊗ v_t (complex decay λ per
 /// feature), N_t = φq_t^H S_t, u = N ⊙ split_silu(g), y = RMSNorm(u) (complex γ, β), out = y Wo. No T x T matrix.
+/// How the Bayes state is updated (`BayesVariant`, see `Backend::bayes_gen_scan`).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BayesVariant {
+    /// The plain sum with fixed decays (or the delta rule with `bayes_delta`).
+    #[default]
+    Sum,
+    /// Selective: the memory |λ| and the rotation arg λ of every feature depend on the token,
+    /// λ_t = sigmoid(a + g_a Im θq_t) e^{i (b + g_b Im θk_t)} with gains g_a, g_b per feature that start at 0.
+    Selective,
+    /// Kalman: every feature carries an uncertainty P (prediction P' = |λ|² P + q, q = (1 − |λ|²) e^{q̃}); the
+    /// token writes at the unit key κ with the gain g = P' / (mean P' + r_t), r_t = softplus(Im of the first θk
+    /// column of the head): S = λ S + g κ (v − κ^H λ S), P = P' (1 − g / hd).
+    Kalman,
+}
+
+impl BayesVariant {
+    /// Mode argument of `Backend::bayes_gen_scan`.
+    pub fn mode(self) -> u32 {
+        match self {
+            BayesVariant::Sum => 0,
+            BayesVariant::Selective => 1,
+            BayesVariant::Kalman => 2,
+        }
+    }
+
+    /// Rows of the decay parameters [rows, w]: a, b (+ g_a, g_b selective; + q̃ Kalman).
+    pub fn decay_rows(self) -> usize {
+        match self {
+            BayesVariant::Sum => 2,
+            BayesVariant::Selective => 4,
+            BayesVariant::Kalman => 3,
+        }
+    }
+}
+
+fn is_sum(v: &BayesVariant) -> bool {
+    *v == BayesVariant::Sum
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum BayesLayers {
@@ -147,6 +187,9 @@ pub struct EngineConfig {
     /// head) instead of summed up, so that old associations can be replaced. Same parameters as without.
     #[serde(default)]
     pub bayes_delta: bool,
+    /// Update rule of the Bayes state (selective decays or Kalman gains); excludes `bayes_delta`.
+    #[serde(default, skip_serializing_if = "is_sum")]
+    pub bayes_variant: BayesVariant,
     /// Pyramid attention in place of the full softmax attention (0: off): every query sees the last `window`
     /// tokens one by one and, further back, about `pyramid_blocks` blocks per level of a Haar pyramid of keys and
     /// values (blocks of 2, 4, 8, ... tokens), one softmax over all of them (see `Backend::pyramid_attention`).
@@ -217,7 +260,7 @@ impl Default for EngineConfig {
     fn default() -> Self {
         // New models: full attention over the sequence, complex values, plain residuals (checkpoints without these
         // fields keep the RM behaviour, see the serde defaults).
-        Self { vocab_size: 50282, width: 256, layers: 12, heads: 4, ffn_hidden: 1024, window: 512, seq_len: 512, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: BayesLayers::None, bayes_delta: false, pyramid_blocks: 0, factorized_head: false, torus_head: false, torus_frequent: 0, torus_first_scale: 0, dense_attention: false, pyramid_refine: 0, pyramid_detail_heads: 0, pyramid_gate: false, pyramid_detail_correction: false, real: false, kv_heads: 0, head_size: 0, rope_base: 0.0, tokenizer: String::new() }
+        Self { vocab_size: 50282, width: 256, layers: 12, heads: 4, ffn_hidden: 1024, window: 512, seq_len: 512, complex_values: true, standard_residual: true, standard_rope: true, hermitian_scores: false, attention_output: false, rms_norm: false, scaled_init: false, tied_head: false, wavelet_mixer: WaveletMixer::None, qk_norm: false, value_phase: false, selective_mixer: false, hedgehog: false, bayes_layers: BayesLayers::None, bayes_delta: false, bayes_variant: BayesVariant::Sum, pyramid_blocks: 0, factorized_head: false, torus_head: false, torus_frequent: 0, torus_first_scale: 0, dense_attention: false, pyramid_refine: 0, pyramid_detail_heads: 0, pyramid_gate: false, pyramid_detail_correction: false, real: false, kv_heads: 0, head_size: 0, rope_base: 0.0, tokenizer: String::new() }
     }
 }
 
@@ -406,6 +449,9 @@ impl EngineConfig {
             "bayes-triple-qwen" => Some(Self { vocab_size: 151936, layers: 24, window: 512, seq_len: 512, ..Self::preset("bayes-triple").unwrap() }),
             // Round 10: the Bayes layers of bayes-triple with the delta rule (overwrite instead of sum).
             "bayes-triple-delta" => Some(Self { bayes_delta: true, ..Self::preset("bayes-triple").unwrap() }),
+            // Round 14: selective decays (memory and rotation per token) / Kalman gains (uncertainty per feature).
+            "bayes-triple-sel" => Some(Self { bayes_variant: BayesVariant::Selective, ..Self::preset("bayes-triple").unwrap() }),
+            "bayes-triple-kalman" => Some(Self { bayes_variant: BayesVariant::Kalman, ..Self::preset("bayes-triple").unwrap() }),
             // Round 11: bayes-triple with pyramid attention (64 tokens exact, then 32 blocks per level).
             "bayes-triple-pyramid" => Some(Self { window: 64, pyramid_blocks: 32, ..Self::preset("bayes-triple").unwrap() }),
             // The pyramid model with the delta rule in its Bayes layers.
@@ -682,10 +728,11 @@ impl Layout {
                 MixerOffsets { wvg, taps_re, taps_im, wo, wsel }
             });
             assert!(c.bayes_layers == BayesLayers::None || (c.complex_values && c.standard_residual && c.wavelet_mixer == WaveletMixer::None), "bayes_layers needs complex_values, standard_residual and no wavelet mixer");
+            assert!(c.bayes_variant == BayesVariant::Sum || !c.bayes_delta, "bayes_variant excludes bayes_delta");
             let bayes = c.layer_has_bayes(l).then(|| {
                 let wtheta = complex(&mut add, &format!("layer{l}.bayes.wtheta"), w, 2 * w);
                 let wvg = complex(&mut add, &format!("layer{l}.bayes.wvg"), w, 2 * w);
-                let decay = add(format!("layer{l}.bayes.decay"), vec![2, w]);
+                let decay = add(format!("layer{l}.bayes.decay"), vec![c.bayes_variant.decay_rows(), w]);
                 let norm = norm(&mut add, &format!("layer{l}.bayes.norm"));
                 let wo = complex(&mut add, &format!("layer{l}.bayes.wo"), w, w);
                 BayesOffsets { wtheta, wvg, decay, norm, wo }
@@ -1828,7 +1875,9 @@ impl<B: Backend> Model<B> {
             b.gemm(&Gemm::new(rows, 4 * w, 2 * w, false, false), &a.h1, wtheta, &mut a.theta);
             b.gemm(&Gemm::new(rows, 4 * w, 2 * w, false, false), &a.h1, wvg, &mut a.vg);
             b.copy(&a.vg, 0, &mut a.cg, 0, rows * 4 * w);
-            if c.bayes_delta {
+            if c.bayes_variant != BayesVariant::Sum {
+                b.bayes_gen_scan(c.bayes_variant.mode(), &a.theta, &a.vg, 4 * w, rows, t, heads, hd, c.bayes_chunk(), &self.params, bo.decay, &mut a.cg, &mut a.states, &mut ws.bayes_scratch);
+            } else if c.bayes_delta {
                 b.bayes_delta_scan(&a.theta, &a.vg, 4 * w, rows, t, heads, hd, c.bayes_chunk(), &self.params, bo.decay, &mut a.cg, &mut a.states, &mut ws.bayes_scratch);
             } else {
                 b.bayes_scan(&a.theta, &a.vg, 4 * w, rows, t, heads, hd, c.bayes_chunk(), &self.params, bo.decay, &mut a.cg, &mut a.states, &mut ws.bayes_scratch);
@@ -2247,7 +2296,9 @@ impl<B: Backend> Model<B> {
                 b.gated_backward(&a.cg, &ws.d_u, rows, w, &mut ws.d_cg);
                 b.copy(&ws.d_cg, 0, &mut ws.d_vg, 0, rows * 4 * w);
                 b.fill(&mut ws.d_theta, 0, rows * 4 * w, 0.0);
-                if c.bayes_delta {
+                if c.bayes_variant != BayesVariant::Sum {
+                    b.bayes_gen_scan_backward(c.bayes_variant.mode(), &a.theta, &a.vg, 4 * w, rows, t, heads, hd, c.bayes_chunk(), &self.params, bo.decay, &ws.d_cg, &a.states, &mut ws.bayes_scratch, &mut ws.d_theta, &mut ws.d_vg, &mut self.grads);
+                } else if c.bayes_delta {
                     b.bayes_delta_scan_backward(&a.theta, &a.vg, 4 * w, rows, t, heads, hd, c.bayes_chunk(), &self.params, bo.decay, &ws.d_cg, &a.states, &mut ws.bayes_scratch, &mut ws.d_theta, &mut ws.d_vg, &mut self.grads);
                 } else {
                     b.bayes_scan_backward(&a.theta, &a.vg, 4 * w, rows, t, heads, hd, c.bayes_chunk(), &self.params, bo.decay, &ws.d_cg, &a.states, &mut ws.bayes_scratch, &mut ws.d_theta, &mut ws.d_vg, &mut self.grads);

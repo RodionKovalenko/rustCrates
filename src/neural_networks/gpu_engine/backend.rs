@@ -22,7 +22,8 @@ pub const BAYES_SUB: usize = 8;
 pub fn bayes_scratch_len(seqs: usize, heads: usize, hd: usize, seq_len: usize, chunk: usize) -> usize {
     let block = seqs * heads * seq_len.div_ceil(chunk) * hd * hd * 2;
     // The delta rule (bayes_delta_scan_backward) recomputes the states of one chunk per (sequence, head) instead.
-    (block * (1 + chunk.div_ceil(BAYES_SUB) + BAYES_SUB)).max(seqs * heads * chunk * hd * hd * 2)
+    // bayes_gen_scan_backward: the same, plus P' (hd floats) and the denominator D per position of the Kalman variant.
+    (block * (1 + chunk.div_ceil(BAYES_SUB) + BAYES_SUB)).max(seqs * heads * chunk * hd * hd * 2 + seqs * heads * seq_len * (hd + 1))
 }
 
 /// Pyramid attention: the candidates of the query at position `t` (0-based, keys 0..=t), as (level, first
@@ -345,6 +346,22 @@ pub trait Backend {
     /// the decay gradients to `grads`. `scratch`: `bayes_scratch_len` floats.
     #[allow(clippy::too_many_arguments)]
     fn bayes_delta_scan_backward(&self, theta: &Self::Buf, v: &Self::Buf, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, chunk: usize, params: &Self::Buf, decay_off: usize, d_out: &Self::Buf, states: &Self::Buf, scratch: &mut Self::Buf, d_theta: &mut Self::Buf, d_v: &mut Self::Buf, grads: &mut Self::Buf);
+
+    /// Generalized Bayes recurrence (`mode` 1 = selective, 2 = Kalman; see `BayesVariant`), one scan per sequence
+    /// and head like `bayes_delta_scan`. With the unit key κ = φk / sqrt(hd) and the decay parameters
+    /// a, b, (g_a, g_b | q̃) = rows of params[decay_off..] (each w long, feature c = h hd + m):
+    ///   selective: λ_t = sigmoid(a + g_a Im θ[t, 2w + c]) e^{i (b + g_b Im θ[t, 3w + c])},
+    ///              S_t = λ_t S_{t-1} + φk_t v_t^T                                 (the plain sum, per-token decay)
+    ///   Kalman:    λ = sigmoid(a) e^{ib}, ρ = |λ|², q = (1 − ρ) e^{q̃}, P_{-1} = 1,
+    ///              P' = ρ P + q, D = mean_m P' + softplus(θ[t, 3w + h hd]), g = P' / D,
+    ///              S' = λ S_{t-1}, e = v − κ^H S', S_t = S' + g κ e^T, P = P' − P'² / (hd D)
+    ///   N_t[j] = Σ_m conj(φq_t[m]) S_t[m, j] (written to `out`). `states`: the state at the start of every chunk.
+    #[allow(clippy::too_many_arguments)]
+    fn bayes_gen_scan(&self, mode: u32, theta: &Self::Buf, v: &Self::Buf, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, chunk: usize, params: &Self::Buf, decay_off: usize, out: &mut Self::Buf, states: &mut Self::Buf, scratch: &mut Self::Buf);
+    /// Backward pass of `bayes_gen_scan`: writes dθ (θq, θk and the Im columns the mode reads) into `d_theta`, dv
+    /// into `d_v`, adds the decay-parameter gradients to `grads`. `scratch`: `bayes_scratch_len` floats.
+    #[allow(clippy::too_many_arguments)]
+    fn bayes_gen_scan_backward(&self, mode: u32, theta: &Self::Buf, v: &Self::Buf, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, chunk: usize, params: &Self::Buf, decay_off: usize, d_out: &Self::Buf, states: &Self::Buf, scratch: &mut Self::Buf, d_theta: &mut Self::Buf, d_v: &mut Self::Buf, grads: &mut Self::Buf);
 
     /// Pyramid attention, build: the Haar pyramid of keys and values per sequence and head. Level 0 are the keys
     /// `kh` (head-planar rows: per head [re(hd) | im(hd)]) and the values in `qkv` (re at column 2w + h hd + d, im

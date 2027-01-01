@@ -22,7 +22,7 @@ pub(crate) const KERNEL_NAMES: &[&str] = &[
     "layer_norm_backward", "rope_to_heads", "rope_from_heads", "softmax_window", "softmax_window_backward", "softmax_band", "normalize_window", "normalize_window_backward", "attention_distill", "hedgehog_features", "hedgehog_features_backward", "attention_residual", "real_part_scaled",
     "gated", "gated_backward", "leaky_residual", "leaky_residual_backward", "cross_entropy", "distill_cross_entropy", "embed", "embed_backward", "adamw",
     "rms_norm", "rms_norm_backward", "swiglu", "swiglu_backward", "rope_rows", "wavelet_conv", "wavelet_conv_backward_input", "wavelet_conv_backward_taps",
-    "wavelet_conv_backward_gates", "head_norm", "head_norm_backward", "phase_rotate", "bayes_fwd_local", "bayes_fwd_carry", "bayes_fwd_start", "bayes_bwd_local", "bayes_bwd_carry", "bayes_bwd_chunks", "bayes_delta_fwd", "bayes_delta_bwd", "pyramid_build_level", "pyramid_build_level_backward", "pyramid_tile_fwd", "pyramid_tile_bwd",
+    "wavelet_conv_backward_gates", "head_norm", "head_norm_backward", "phase_rotate", "bayes_fwd_local", "bayes_fwd_carry", "bayes_fwd_start", "bayes_bwd_local", "bayes_bwd_carry", "bayes_bwd_chunks", "bayes_delta_fwd", "bayes_delta_bwd", "bayes_gen_fwd", "bayes_gen_bwd", "pyramid_build_level", "pyramid_build_level_backward", "pyramid_tile_fwd", "pyramid_tile_bwd",
     "group_member_logits", "group_member_dx", "group_member_grads",
 ];
 
@@ -473,6 +473,26 @@ impl Backend for CudaBackend {
         let blocks = LaunchConfig { grid_dim: (n_bh as u32, 1, 1), block_dim: ((16 * hd) as u32, 1, 1), shared_mem_bytes: 0 };
         let a = [ld, seq_len, heads, hd, chunk, decay_off].map(|x| x as i64);
         unsafe { self.stream.launch_builder(self.f("bayes_delta_bwd")).arg(theta).arg(v).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(params).arg(&a[5]).arg(d_out).arg(states).arg(&mut *scratch).arg(d_theta).arg(d_v).arg(grads).launch(blocks) }.expect("bayes_delta_bwd");
+    }
+
+    fn bayes_gen_scan(&self, mode: u32, theta: &CudaSlice<f32>, v: &CudaSlice<f32>, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, chunk: usize, params: &CudaSlice<f32>, decay_off: usize, out: &mut CudaSlice<f32>, states: &mut CudaSlice<f32>, _scratch: &mut CudaSlice<f32>) {
+        assert!(hd <= 64 && hd % 2 == 0 && (mode == 1 || mode == 2), "bayes_gen_scan: head_dim even and at most 64, mode 1 or 2");
+        let n_bh = rows / seq_len * heads;
+        assert!(states.len() >= n_bh * seq_len.div_ceil(chunk) * hd * hd * 2, "bayes_gen_scan: states too small");
+        let blocks = LaunchConfig { grid_dim: (n_bh as u32, 1, 1), block_dim: ((16 * hd) as u32, 1, 1), shared_mem_bytes: 0 };
+        let a = [ld, seq_len, heads, hd, chunk, decay_off].map(|x| x as i64);
+        let mode = mode as i32;
+        unsafe { self.stream.launch_builder(self.f("bayes_gen_fwd")).arg(&mode).arg(theta).arg(v).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(params).arg(&a[5]).arg(out).arg(states).launch(blocks) }.expect("bayes_gen_fwd");
+    }
+
+    fn bayes_gen_scan_backward(&self, mode: u32, theta: &CudaSlice<f32>, v: &CudaSlice<f32>, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, chunk: usize, params: &CudaSlice<f32>, decay_off: usize, d_out: &CudaSlice<f32>, states: &CudaSlice<f32>, scratch: &mut CudaSlice<f32>, d_theta: &mut CudaSlice<f32>, d_v: &mut CudaSlice<f32>, grads: &mut CudaSlice<f32>) {
+        assert!(hd <= 64 && hd % 2 == 0 && (mode == 1 || mode == 2), "bayes_gen_scan_backward: head_dim even and at most 64, mode 1 or 2");
+        let n_bh = rows / seq_len * heads;
+        assert!(scratch.len() >= n_bh * chunk * hd * hd * 2 + n_bh * seq_len * (hd + 1), "bayes_gen_scan_backward: scratch too small");
+        let blocks = LaunchConfig { grid_dim: (n_bh as u32, 1, 1), block_dim: ((16 * hd) as u32, 1, 1), shared_mem_bytes: 0 };
+        let a = [ld, seq_len, heads, hd, chunk, decay_off].map(|x| x as i64);
+        let mode = mode as i32;
+        unsafe { self.stream.launch_builder(self.f("bayes_gen_bwd")).arg(&mode).arg(theta).arg(v).arg(&a[0]).arg(&a[1]).arg(&a[2]).arg(&a[3]).arg(&a[4]).arg(params).arg(&a[5]).arg(d_out).arg(states).arg(&mut *scratch).arg(d_theta).arg(d_v).arg(grads).launch(blocks) }.expect("bayes_gen_bwd");
     }
 
     fn pyramid_build(&self, kh: &CudaSlice<f32>, qkv: &CudaSlice<f32>, rows: usize, seq_len: usize, heads: usize, hd: usize, _params: &CudaSlice<f32>, gate: Option<usize>, pk: &mut CudaSlice<f32>, pv: &mut CudaSlice<f32>) {

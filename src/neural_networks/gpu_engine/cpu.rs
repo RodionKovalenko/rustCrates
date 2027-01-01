@@ -66,6 +66,91 @@ pub(crate) fn bayes_step(st: &mut [(f32, f32)], lam: &[(f32, f32)], fk: &[(f32, 
     }
 }
 
+/// Softplus ln(1 + e^x), stable for large x.
+pub(crate) fn softplus(x: f32) -> f32 {
+    if x > 20.0 { x } else { x.exp().ln_1p() }
+}
+
+/// Everything the generalized Bayes recurrence (`Backend::bayes_gen_scan`) computes for one sequence and head:
+/// the states S_t (index t + 1, index 0 the empty state), the decays λ_t, and for the Kalman mode P'_t, D_t and
+/// the uncertainty after every step (index t + 1, index 0 = P_{-1} = 1).
+pub(crate) struct GenTrace {
+    pub s: Vec<(f32, f32)>,
+    pub lam: Vec<(f32, f32)>,
+    pub pp: Vec<f32>,
+    pub d: Vec<f32>,
+    pub pa: Vec<f32>,
+}
+
+/// Decay λ_t of feature c at row r: (λ, pre-activation of |λ|, angle).
+pub(crate) fn gen_lambda(mode: u32, params: &[f32], decay_off: usize, theta: &[f32], r: usize, ld: usize, w: usize, c: usize) -> ((f32, f32), f32, f32) {
+    let (mut pre, mut ang) = (params[decay_off + c], params[decay_off + w + c]);
+    if mode == 1 {
+        pre += params[decay_off + 2 * w + c] * theta[r * ld + 2 * w + c];
+        ang += params[decay_off + 3 * w + c] * theta[r * ld + 3 * w + c];
+    }
+    let rad = sigmoid(pre);
+    ((rad * ang.cos(), rad * ang.sin()), pre, ang)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn gen_trace(mode: u32, theta: &[f32], v: &[f32], ld: usize, s: usize, seq_len: usize, w: usize, h: usize, hd: usize, params: &[f32], decay_off: usize) -> GenTrace {
+    let kalman = mode == 2;
+    let norm = 1.0 / (hd as f32).sqrt();
+    let mut tr = GenTrace { s: vec![(0.0, 0.0); (seq_len + 1) * hd * hd], lam: vec![(0.0, 0.0); seq_len * hd], pp: vec![0.0; seq_len * hd], d: vec![0.0; seq_len], pa: vec![1.0; (seq_len + 1) * hd] };
+    let (rho, q): (Vec<f32>, Vec<f32>) = (0..hd)
+        .map(|m| {
+            let c = h * hd + m;
+            let rad = sigmoid(params[decay_off + c]);
+            let rho = rad * rad;
+            (rho, if kalman { (1.0 - rho) * params[decay_off + 2 * w + c].exp() } else { 0.0 })
+        })
+        .unzip();
+    let mut st = vec![(0.0f32, 0.0f32); hd * hd];
+    let mut p = vec![1.0f32; hd];
+    for t in 0..seq_len {
+        let r = s * seq_len + t;
+        for m in 0..hd {
+            tr.lam[t * hd + m] = gen_lambda(mode, params, decay_off, theta, r, ld, w, h * hd + m).0;
+        }
+        for (i, x) in st.iter_mut().enumerate() {
+            let ((lr, li), (sr, si)) = (tr.lam[t * hd + i / hd], *x);
+            *x = (lr * sr - li * si, lr * si + li * sr);
+        }
+        let (_, fk) = bayes_features(theta, r, ld, w, h, hd);
+        if kalman {
+            let pp: Vec<f32> = (0..hd).map(|m| rho[m] * p[m] + q[m]).collect();
+            let d = pp.iter().sum::<f32>() / hd as f32 + softplus(theta[r * ld + 3 * w + h * hd]);
+            for j in 0..hd {
+                let (mut ur, mut ui) = (0.0f32, 0.0f32);
+                for m in 0..hd {
+                    let ((kr, ki), (sr, si)) = (fk[m], st[m * hd + j]);
+                    ur += kr * sr + ki * si;
+                    ui += kr * si - ki * sr;
+                }
+                let (er, ei) = (v[r * ld + h * hd + j] - norm * ur, v[r * ld + 2 * w + h * hd + j] - norm * ui);
+                for m in 0..hd {
+                    let (kr, ki) = fk[m];
+                    let g = pp[m] / d * norm;
+                    let x = &mut st[m * hd + j];
+                    x.0 += g * (kr * er - ki * ei);
+                    x.1 += g * (kr * ei + ki * er);
+                }
+            }
+            for m in 0..hd {
+                p[m] = pp[m] - pp[m] * pp[m] / (hd as f32 * d);
+                tr.pp[t * hd + m] = pp[m];
+                tr.pa[(t + 1) * hd + m] = p[m];
+            }
+            tr.d[t] = d;
+        } else {
+            bayes_step(&mut st, &vec![(1.0, 0.0); hd], &fk, v, r, ld, w, h, hd);
+        }
+        tr.s[(t + 1) * hd * hd..(t + 2) * hd * hd].copy_from_slice(&st);
+    }
+    tr
+}
+
 /// One delta-rule step of head h at row r: S' = λ S, u = κ^H S', S = S' + β κ (v − u)^T with κ = φk / sqrt(hd) and
 /// β = sigmoid(θ[r, 3w + h hd]).
 #[allow(clippy::too_many_arguments)]
@@ -1321,6 +1406,211 @@ impl Backend for CpuBackend {
                 let (er, ei) = (b.cos(), b.sin());
                 grads[decay_off + c] += (rr * (1.0 - rr) * (gr * er + gi * ei)) as f32;
                 grads[decay_off + w + c] += (rr * (gr * -ei + gi * er)) as f32;
+            }
+        }
+    }
+
+    fn bayes_gen_scan(&self, mode: u32, theta: &Vec<f32>, v: &Vec<f32>, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, chunk: usize, params: &Vec<f32>, decay_off: usize, out: &mut Vec<f32>, states: &mut Vec<f32>, _scratch: &mut Vec<f32>) {
+        assert!(mode == 1 || mode == 2, "bayes_gen_scan: mode 1 (selective) or 2 (Kalman)");
+        assert!(states.len() >= rows / seq_len * heads * seq_len.div_ceil(chunk) * hd * hd * 2, "bayes_gen_scan: states too small");
+        let w = heads * hd;
+        let results: Vec<(usize, usize, Vec<(f32, f32)>)> = (0..rows / seq_len * heads)
+            .into_par_iter()
+            .map(|sh| {
+                let (s, h) = (sh / heads, sh % heads);
+                let tr = gen_trace(mode, theta, v, ld, s, seq_len, w, h, hd, params, decay_off);
+                let mut res = vec![(0.0f32, 0.0f32); seq_len * hd];
+                for t in 0..seq_len {
+                    let (fq, _) = bayes_features(theta, s * seq_len + t, ld, w, h, hd);
+                    let st = &tr.s[(t + 1) * hd * hd..(t + 2) * hd * hd];
+                    for j in 0..hd {
+                        let (mut nr, mut ni) = (0.0f32, 0.0f32);
+                        for m in 0..hd {
+                            let ((qr, qi), (sr, si)) = (fq[m], st[m * hd + j]);
+                            nr += qr * sr + qi * si;
+                            ni += qr * si - qi * sr;
+                        }
+                        res[t * hd + j] = (nr, ni);
+                    }
+                }
+                (s, h, res)
+            })
+            .collect();
+        for (s, h, res) in results {
+            for t in 0..seq_len {
+                let r = s * seq_len + t;
+                for j in 0..hd {
+                    out[r * ld + h * hd + j] = res[t * hd + j].0;
+                    out[r * ld + 2 * w + h * hd + j] = res[t * hd + j].1;
+                }
+            }
+        }
+    }
+
+    fn bayes_gen_scan_backward(&self, mode: u32, theta: &Vec<f32>, v: &Vec<f32>, ld: usize, rows: usize, seq_len: usize, heads: usize, hd: usize, chunk: usize, params: &Vec<f32>, decay_off: usize, d_out: &Vec<f32>, states: &Vec<f32>, scratch: &mut Vec<f32>, d_theta: &mut Vec<f32>, d_v: &mut Vec<f32>, grads: &mut Vec<f32>) {
+        let seqs = rows / seq_len;
+        assert!(scratch.len() >= super::backend::bayes_scratch_len(seqs, heads, hd, seq_len, chunk), "bayes_gen_scan_backward: scratch too small");
+        assert!(states.len() >= seqs * heads * seq_len.div_ceil(chunk) * hd * hd * 2, "bayes_gen_scan_backward: states too small");
+        let (w, kalman, selective) = (heads * hd, mode == 2, mode == 1);
+        let norm = 1.0 / (hd as f32).sqrt();
+        // Per sequence and head: (column, value) pairs of dθ, dv, and the decay-parameter gradients (rows x hd).
+        type Out = (usize, usize, Vec<(usize, f32)>, Vec<(f32, f32)>, Vec<f64>);
+        let results: Vec<Out> = (0..seqs * heads)
+            .into_par_iter()
+            .map(|sh| {
+                let (s, h) = (sh / heads, sh % heads);
+                let tr = gen_trace(mode, theta, v, ld, s, seq_len, w, h, hd, params, decay_off);
+                let mut dth: Vec<(usize, f32)> = Vec::new();
+                let mut dv = vec![(0.0f32, 0.0f32); seq_len * hd];
+                // Decay-parameter gradients: rows a, b, (g_a, g_b | q̃), per feature m.
+                let mut dpar = vec![0.0f64; 4 * hd];
+                let mut dlam_sum = vec![(0.0f64, 0.0f64); hd];
+                let (mut drho, mut dq) = (vec![0.0f64; hd], vec![0.0f64; hd]);
+                let mut dp_carry = vec![0.0f32; hd];
+                let mut fut = vec![(0.0f32, 0.0f32); hd * hd];
+                for t in (0..seq_len).rev() {
+                    let r = s * seq_len + t;
+                    let (fq, fk) = bayes_features(theta, r, ld, w, h, hd);
+                    let kap: Vec<(f32, f32)> = fk.iter().map(|&(a, b)| (a * norm, b * norm)).collect();
+                    let cur = &tr.s[(t + 1) * hd * hd..(t + 2) * hd * hd];
+                    let prev = &tr.s[t * hd * hd..(t + 1) * hd * hd];
+                    let lam = &tr.lam[t * hd..(t + 1) * hd];
+                    let dn: Vec<(f32, f32)> = (0..hd).map(|j| (d_out[r * ld + h * hd + j], d_out[r * ld + 2 * w + h * hd + j])).collect();
+                    // R = fut + φq dN^T;  dφq[m] = Σ_j S_t[m, j] conj(dN_j)
+                    let mut big_r = fut.clone();
+                    for m in 0..hd {
+                        let (qr, qi) = fq[m];
+                        let (mut gr, mut gi) = (0.0f32, 0.0f32);
+                        for j in 0..hd {
+                            let (nr, ni) = dn[j];
+                            let i = m * hd + j;
+                            big_r[i].0 += qr * nr - qi * ni;
+                            big_r[i].1 += qr * ni + qi * nr;
+                            let (sr, si) = cur[i];
+                            gr += sr * nr + si * ni;
+                            gi += si * nr - sr * ni;
+                        }
+                        dth.push((r * ld + h * hd + m, -gr * qi + gi * qr));
+                    }
+                    // Write gains γ (Kalman g = P'/D, else sqrt(hd) so that γ κ = φk) and δ (Kalman: e = v − κ^H S').
+                    let gam: Vec<f32> = (0..hd).map(|m| if kalman { tr.pp[t * hd + m] / tr.d[t] } else { (hd as f32).sqrt() }).collect();
+                    let delta = if kalman { 1.0f32 } else { 0.0 };
+                    let sp: Vec<(f32, f32)> = (0..hd * hd).map(|i| { let ((lr, li), (pr, pi)) = (lam[i / hd], prev[i]); (lr * pr - li * pi, lr * pi + li * pr) }).collect();
+                    let mut e = vec![(0.0f32, 0.0f32); hd];
+                    let mut wv = vec![(0.0f32, 0.0f32); hd];
+                    for j in 0..hd {
+                        let (mut ur, mut ui, mut wr, mut wi) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                        for m in 0..hd {
+                            let (kr, ki) = kap[m];
+                            let ((sr, si), (rr, ri)) = (sp[m * hd + j], big_r[m * hd + j]);
+                            ur += kr * sr + ki * si;
+                            ui += kr * si - ki * sr;
+                            wr += gam[m] * (kr * rr + ki * ri);
+                            wi += gam[m] * (kr * ri - ki * rr);
+                        }
+                        let (vr, vi) = (v[r * ld + h * hd + j], v[r * ld + 2 * w + h * hd + j]);
+                        e[j] = (vr - delta * ur, vi - delta * ui);
+                        wv[j] = (wr, wi);
+                        dv[t * hd + j] = (wr, wi);
+                    }
+                    let mut dg = vec![0.0f32; hd];
+                    for m in 0..hd {
+                        let (kr, ki) = kap[m];
+                        let (lr, li) = lam[m];
+                        let (mut gr, mut gi, mut glr, mut gli) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                        for j in 0..hd {
+                            let i = m * hd + j;
+                            let ((rr, ri), (er, ei), (sr, si), (wr, wi)) = (big_r[i], e[j], sp[i], wv[j]);
+                            // dκ += γ R conj(e) − δ S' conj(w);  dγ = Re(κ conj(R) e)
+                            gr += gam[m] * (rr * er + ri * ei) - delta * (sr * wr + si * wi);
+                            gi += gam[m] * (ri * er - rr * ei) - delta * (si * wr - sr * wi);
+                            dg[m] += kr * (rr * er + ri * ei) - ki * (rr * ei - ri * er);
+                            // G = R − δ κ w;  dλ += G conj(S_{t-1});  fut = conj(λ) G
+                            let gg = (rr - delta * (kr * wr - ki * wi), ri - delta * (kr * wi + ki * wr));
+                            let (pr, pi) = prev[i];
+                            glr += gg.0 * pr + gg.1 * pi;
+                            gli += gg.1 * pr - gg.0 * pi;
+                            fut[i] = (lr * gg.0 + li * gg.1, lr * gg.1 - li * gg.0);
+                        }
+                        let (fr, fi) = fk[m];
+                        dth.push((r * ld + w + h * hd + m, norm * (-gr * fi + gi * fr)));
+                        let c = h * hd + m;
+                        if selective {
+                            let (_, pre, ang) = gen_lambda(mode, params, decay_off, theta, r, ld, w, c);
+                            let rad = sigmoid(pre);
+                            let dpre = rad * (1.0 - rad) * (glr * ang.cos() + gli * ang.sin());
+                            let dang = rad * (-glr * ang.sin() + gli * ang.cos());
+                            let (alpha, omega) = (theta[r * ld + 2 * w + c], theta[r * ld + 3 * w + c]);
+                            dth.push((r * ld + 2 * w + c, dpre * params[decay_off + 2 * w + c]));
+                            dth.push((r * ld + 3 * w + c, dang * params[decay_off + 3 * w + c]));
+                            dpar[m] += dpre as f64;
+                            dpar[hd + m] += dang as f64;
+                            dpar[2 * hd + m] += (dpre * alpha) as f64;
+                            dpar[3 * hd + m] += (dang * omega) as f64;
+                        } else {
+                            dlam_sum[m].0 += glr as f64;
+                            dlam_sum[m].1 += gli as f64;
+                        }
+                    }
+                    if kalman {
+                        // Adjoint of the uncertainty: P = P' − P'²/(hd D), g = P'/D, D = mean P' + r, P' = ρ P_{t-1} + q.
+                        let d = tr.d[t];
+                        let hdf = hd as f32;
+                        let pp = &tr.pp[t * hd..(t + 1) * hd];
+                        let mut d_d = 0.0f32;
+                        for m in 0..hd {
+                            d_d += dp_carry[m] * pp[m] * pp[m] / (hdf * d * d) - dg[m] * pp[m] / (d * d);
+                        }
+                        let z = theta[r * ld + 3 * w + h * hd];
+                        dth.push((r * ld + 3 * w + h * hd, d_d * sigmoid(z)));
+                        for m in 0..hd {
+                            let dpp = dp_carry[m] * (1.0 - 2.0 * pp[m] / (hdf * d)) + dg[m] / d + d_d / hdf;
+                            let c = h * hd + m;
+                            let rad = sigmoid(params[decay_off + c]);
+                            drho[m] += (dpp * tr.pa[t * hd + m]) as f64;
+                            dq[m] += dpp as f64;
+                            dp_carry[m] = rad * rad * dpp;
+                        }
+                    }
+                }
+                for m in 0..hd {
+                    let c = h * hd + m;
+                    if !selective {
+                        let (gr, gi) = dlam_sum[m];
+                        let (a, b) = (params[decay_off + c] as f64, params[decay_off + w + c] as f64);
+                        let rr = 1.0 / (1.0 + (-a).exp());
+                        let (er, ei) = (b.cos(), b.sin());
+                        dpar[m] += rr * (1.0 - rr) * (gr * er + gi * ei);
+                        dpar[hd + m] += rr * (gr * -ei + gi * er);
+                    }
+                    if kalman {
+                        let a = params[decay_off + c] as f64;
+                        let rad = 1.0 / (1.0 + (-a).exp());
+                        let eq = (params[decay_off + 2 * w + c] as f64).exp();
+                        let q = (1.0 - rad * rad) * eq;
+                        dpar[m] += (drho[m] - dq[m] * eq) * 2.0 * rad * rad * (1.0 - rad);
+                        dpar[2 * hd + m] += dq[m] * q;
+                    }
+                }
+                (s, h, dth, dv, dpar)
+            })
+            .collect();
+        let rows_par = if selective { 4 } else if kalman { 3 } else { 2 };
+        for (s, h, dth, dv, dpar) in results {
+            for (i, g) in dth {
+                d_theta[i] += g;
+            }
+            for t in 0..seq_len {
+                let r = s * seq_len + t;
+                for m in 0..hd {
+                    d_v[r * ld + h * hd + m] = dv[t * hd + m].0;
+                    d_v[r * ld + 2 * w + h * hd + m] = dv[t * hd + m].1;
+                }
+            }
+            for row in 0..rows_par {
+                for m in 0..hd {
+                    grads[decay_off + row * w + h * hd + m] += dpar[row * hd + m] as f32;
+                }
             }
         }
     }
