@@ -1587,3 +1587,25 @@ Nachtrag 12u: Ergebnis Destillation Qwen3-0.6B -> bayes-triple-qwen (Kaggle T4, 
 - Textfortsetzungen (CPU, T 0.7, top-k 40, 25 Tokens/s): grammatisch flüssiges Deutsch im Wikipedia-Stil,
   inhaltlich noch frei erfunden ("Berlin ist die Hauptstadt von Deutschland, und ..." dann Unsinn über Stadien).
 - Weiter: Lauf 2/3 mit RESUME (Schedule über 36000 Schritte, lr noch 5.3e-4), danach Chat-Feintuning des Schülers.
+
+Nachtrag 12v: Runde 14 – selektive und Kalman-Bayes-Schicht (A und B)
+- Allgemeine Rekurrenz pro Kopf (Backend::bayes_gen_scan, CPU und CUDA bayes_gen_fwd/bwd):
+  S_t = S' + γ_m κ_m (v − δ κ^H S'), S' = λ_t ⊙ S_{t-1}, Auslese N = φq^H S_t.
+  - A, selektiv (bayes-triple-sel): λ_t = σ(a + g_a·Im θq) · e^{i(b + g_b·Im θk)} pro Token (die bisher
+    ungenutzten Imaginärspalten von θ), γ = √hd, δ = 0. g_a = g_b = 0 am Anfang: startet exakt wie bayes-triple.
+  - B, Kalman (bayes-triple-kalman): Unsicherheit P pro Merkmal, P' = ρP + q (ρ = |λ|², q = (1−ρ)e^{q̃}),
+    D = mittleres P' + softplus(r_t), Gewinn g = P'/D, δ = 1 (Korrektur nur um den Vorhersagefehler),
+    P = P' − P'²/(hd·D).
+  - Tests: Gradienten des ganzen Modells und jedes Zerfallsparameters gegen zentrale Differenzen (3 %).
+- Vergleich, Einstellungen wie engine-arch-bayes-triple-9k (Kontext 2048, 4 x 2048 Token, LR 6e-4, Plan über
+  9000 Schritte, Zeitlimit 1.7 h), Validierungsverlust:
+    Schritt            1500   3000   4000   Ende
+    bayes-triple       3.900  3.413  3.193  (4500: 3.109)
+    bayes-triple-delta 3.893  3.470  3.279  (4500: 3.179)
+    A selektiv         3.904  3.418  3.196  3.117 (Schritt 4463)
+  - A: GPU-Check OK (größte relative Gradientenabweichung 1.33e-6). Gleichauf mit bayes-triple (±0.005),
+    besser als delta, aber 6043 statt 7354 Tokens/s (−18 %). Positionen: 0–256 3.198, 256–512 3.186,
+    512–1024 3.136, 1024–2048 3.071. Die Token-Abhängigkeit der Zerfälle bringt in 37 M Tokens nichts.
+  - B: erster Lauf hing im GPU-Check. Fehler: im Kalman-Vorlauf von bayes_gen_bwd liefen nur die Lanes 0..15,
+    delta_sum16 shuffelt aber mit voller Warp-Maske -> Warten auf Lanes 16..31 ohne Ende. Behoben (ganzer
+    erster Warp rechnet, nur j == 0 schreibt). Neustart nach dem Quota-Reset (Wochenquote war erschöpft).
