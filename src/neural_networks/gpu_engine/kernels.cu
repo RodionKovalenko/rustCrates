@@ -1957,7 +1957,9 @@ extern "C" __global__ void __launch_bounds__(1024) bayes_gen_bwd(int mode, const
     const float norm = rsqrtf((float)hd), root = sqrtf((float)hd), hdf = (float)hd;
     float* kp = scratch + (i64)gridDim.x * chunk * hd * hd * 2 + bh * seq_len * (hd + 1);  // P'[t][m], then D[t]
     float* kd = kp + seq_len * hd;
-    if (kal && j == 0) {
+    // The whole first warp runs this (delta_sum16 shuffles over the full warp mask); lanes 16..31 compute the same
+    // values as 0..15 and only j == 0 writes.
+    if (kal && tid < 32) {
         float pk[DELTA_ROWS], rho[DELTA_ROWS], qn[DELTA_ROWS];
         for (int k = 0; k < DELTA_ROWS; k++) {
             const i64 m = lane + 16 * k;
@@ -1986,11 +1988,11 @@ extern "C" __global__ void __launch_bounds__(1024) bayes_gen_bwd(int mode, const
             for (int k = 0; k < DELTA_ROWS; k++) {
                 const i64 m = lane + 16 * k;
                 if (m < hd) {
-                    kp[t * hd + m] = pp[k];
+                    if (j == 0) kp[t * hd + m] = pp[k];
                     pk[k] = pp[k] - pp[k] * pp[k] / (hdf * dd);
                 }
             }
-            if (lane == 0) kd[t] = dd;
+            if (tid == 0) kd[t] = dd;
         }
     }
     __syncthreads();
