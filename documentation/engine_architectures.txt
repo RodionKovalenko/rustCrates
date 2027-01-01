@@ -1576,7 +1576,7 @@ Nachtrag 12t: Ergebnis Qwen3-0.6B Chat-Feintuning (Kaggle T4, 0.86 h)
 
 Nachtrag 12u: Ergebnis Destillation Qwen3-0.6B -> bayes-triple-qwen (Kaggle T4, Lauf 1)
 - GPU-Checks: bayes-triple-qwen GPU = CPU (Gradienten-Abweichung 1.1e-6); mit Lehrer ebenfalls (1.7e-6).
-- Daten: Wikipedia-Teile 0-3 mit Qwen3-Tokenizer, ~3.8 G Tokens in 20 uint32-Shards, 5.35 M Validierungs-Tokens.
+- Daten: Wikipedia-Teile 0-3 mit Qwen3-Tokenizer, ~0.95 G Tokens in 20 uint32-Shards (3.8 GB), 5.35 M Validierungs-Tokens.
 - 10 h, 8777 Schritte à 16 x 512 Tokens (71.9 M Tokens, ~2015 Tokens/s inkl. Lehrer), GPU-Speicher 12.0 von
   15.4 GB, kein übersprungener Schritt (loss scale bis 2^20).
 - Validierungs-CE (gleiche Fenster, gleicher Tokenizer): Lehrer Qwen3-0.6B 2.934; Schüler 5.016 (500) ->
