@@ -1603,9 +1603,17 @@ Nachtrag 12v: Runde 14 – selektive und Kalman-Bayes-Schicht (A und B)
     bayes-triple       3.900  3.413  3.193  (4500: 3.109)
     bayes-triple-delta 3.893  3.470  3.279  (4500: 3.179)
     A selektiv         3.904  3.418  3.196  3.117 (Schritt 4463)
+    B Kalman           3.885  3.458  3.263  3.234 (Schritt 4123)
   - A: GPU-Check OK (größte relative Gradientenabweichung 1.33e-6). Gleichauf mit bayes-triple (±0.005),
     besser als delta, aber 6043 statt 7354 Tokens/s (−18 %). Positionen: 0–256 3.198, 256–512 3.186,
     512–1024 3.136, 1024–2048 3.071. Die Token-Abhängigkeit der Zerfälle bringt in 37 M Tokens nichts.
   - B: erster Lauf hing im GPU-Check. Fehler: im Kalman-Vorlauf von bayes_gen_bwd liefen nur die Lanes 0..15,
     delta_sum16 shuffelt aber mit voller Warp-Maske -> Warten auf Lanes 16..31 ohne Ende. Behoben (ganzer
     erster Warp rechnet, nur j == 0 schreibt). Neustart nach dem Quota-Reset (Wochenquote war erschöpft).
+  - B (Neustart 02.01.2027): GPU-Check OK (1.70e-6). Anfangs am schnellsten von allen (1500: 3.885), ab
+    ~2500 Schritten wie die Delta-Variante (die Korrektur um den Vorhersagefehler, δ = 1, ist das Gemeinsame):
+    bei 4000 3.263 gegenüber 3.193 bei bayes-triple. 5579 Tokens/s (−24 %). Positionen: 0–256 3.282,
+    256–512 3.306, 512–1024 3.248, 1024–2048 3.197.
+  - Fazit Runde 14: keine der beiden Varianten schlägt die einfache Summen-Rekurrenz von bayes-triple bei
+    gleicher Zeit. Die Delta-/Kalman-Korrektur hilft früh und bremst später; Selektivität ist neutral.
+    bayes-triple bleibt die Basis; A/B bleiben als Presets (bayes-triple-sel, bayes-triple-kalman) erhalten.
